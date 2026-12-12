@@ -316,7 +316,7 @@ fn with_state_as_at(
     let census = crate::census::wanted(site);
     if record_times() || census {
         let started = std::time::Instant::now();
-        let pipeline = with_state_timed(this, flush, f);
+        let pipeline = with_state_timed(this, flush, site, f);
         if record_times() {
             recorded(site, started);
         }
@@ -324,12 +324,17 @@ fn with_state_as_at(
             crate::census::note(site, pipeline, started);
         }
     } else {
-        with_state_timed(this, flush, f);
+        with_state_timed(this, flush, site, f);
     }
 }
 
 /// Runs `f` on the list's state; the pipeline bound after it (for the census).
-fn with_state_timed(this: This, flush: bool, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) -> usize {
+fn with_state_timed(
+    this: This,
+    flush: bool,
+    site: usize,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
+) -> usize {
     let Some(list) = host_list(this) else { return 0 };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -337,7 +342,13 @@ fn with_state_timed(this: This, flush: bool, f: impl FnOnce(&crate::host::HostLi
     let state = unsafe { &(*this.cast::<List>()).state };
     let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
     if flush {
-        crate::meshsteps::reason(crate::meshsteps::Ctr::R_COMMAND);
+        use crate::meshsteps::Ctr;
+        crate::meshsteps::reason(match site {
+            SITE_DRAW | SITE_INDEXED => Ctr::R_DRAW,
+            SITE_DISPATCH => Ctr::R_DISPATCH,
+            SITE_STATE => Ctr::R_TARGETS,
+            _ => Ctr::R_COMMAND,
+        });
         state.flush_mesh(list);
     }
     f(list, &mut state);

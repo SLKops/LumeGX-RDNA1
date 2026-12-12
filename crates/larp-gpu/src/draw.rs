@@ -3176,6 +3176,7 @@ impl State {
     /// Like the other state setters below, this only ends a mesh batch when the value changes.
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
         if self.viewports.is_empty() || !viewports_eq(&self.viewports, viewports) {
+            crate::meshsteps::reason(crate::meshsteps::Ctr::R_STATE_CHANGE);
             self.flush_mesh(list);
         }
         if self.cache_viewports(viewports) {
@@ -3194,6 +3195,7 @@ impl State {
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
         if self.scissors.is_empty() || !rects_eq(&self.scissors, rects) {
+            crate::meshsteps::reason(crate::meshsteps::Ctr::R_STATE_CHANGE);
             self.flush_mesh(list);
         }
         if self.cache_scissors(rects) {
@@ -3213,6 +3215,7 @@ impl State {
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
         if !matches!((self.blend, factor), (Some(prev), Some(next)) if f32_array_eq(&prev, next)) {
+            crate::meshsteps::reason(crate::meshsteps::Ctr::R_STATE_CHANGE);
             self.flush_mesh(list);
         }
         if self.cache_blend_factor(factor) {
@@ -3235,6 +3238,7 @@ impl State {
                 self.stencil = Some(reference);
                 return;
             }
+            crate::meshsteps::reason(crate::meshsteps::Ctr::R_STATE_CHANGE);
             self.flush_mesh(list);
         }
         if self.cache_stencil_ref(reference) {
@@ -3254,6 +3258,7 @@ impl State {
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
         if !matches!(self.depth_bounds, Some(prev) if f32_array_eq(&prev, &[min, max])) {
+            crate::meshsteps::reason(crate::meshsteps::Ctr::R_STATE_CHANGE);
             self.flush_mesh(list);
         }
         if self.cache_depth_bounds(min, max) {
@@ -5668,6 +5673,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        crate::meshsteps::reason(crate::meshsteps::Ctr::R_DIRECT);
         self.flush_mesh(list);
         // More than 65,535 groups in a dimension is undefined on the host
         // (D3D12's limit); cut to that, said once.
