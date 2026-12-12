@@ -4830,6 +4830,13 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        // Replaced by our own clears (`crate::ambient::replaced`).
+        if let Some(stage) = p.stages.first()
+            && crate::ambient::replaced(&stage.shader.hash)
+        {
+            crate::ambient::dispatched(list, self, &stage.shader.hash);
+            return;
+        }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]

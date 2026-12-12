@@ -533,7 +533,7 @@ pub(crate) fn title() -> String {
 /// The stage of program `hash` has its views bound now (`crate::draw`);
 /// `None` when that is over.
 pub(crate) fn binding(hash: Option<&str>) {
-    if !on() && !reflections_cleared() && !probe_sweeping() {
+    if !on() && !reflections_cleared() && !probe_sweeping() && !probe_rays_off() {
         return;
     }
     if hash.is_some() {
@@ -544,7 +544,7 @@ pub(crate) fn binding(hash: Option<&str>) {
         Some(GATHER) if on() => IS_GATHER,
         Some(BENT_CONES) if on() => IS_BENT_CONES,
         Some(RAY_MISS) if reflections_cleared() => IS_RAY_MISS,
-        Some(h) if probe_sweeping() && PROBES.contains(&h) => IS_PROBES,
+        Some(h) if (probe_sweeping() || probe_rays_off()) && PROBES.contains(&h) => IS_PROBES,
         _ => NONE,
     };
     CURRENT.set(now);
@@ -634,6 +634,10 @@ pub(crate) fn seen(copy: &std::sync::Arc<HostTexture>, unordered: bool) {
 pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: &str) {
     if READS_STENCIL.replace(false) && GIVEN_UP.get().is_none() {
         make_mask(list, state);
+    }
+    if probe_rays_off() && PROBES.contains(&hash) {
+        clear_probe_outs(list, state);
+        return;
     }
     if probe_sweeping() && PROBES.contains(&hash) && GIVEN_UP.get().is_none() {
         if let Some(k) = probe_step() {
@@ -772,6 +776,36 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: 
 /// Whether the reflections' colour is cleared behind its filter each frame
 /// ([`SPATIAL_FILTER`]): on a host without ray queries, unless
 /// `LARP_RT_RESOLVES=1` keeps the hit shading.
+/// On a card without ray queries the screen probe rays are left out (`crate::pipeline::make`) and
+/// their temporal resolve is replaced by clearing what it writes, so no sky light comes through
+/// them. `LARP_SCREEN_PROBE_RAYS=1` keeps the title's probes.
+pub(crate) fn probe_rays_off() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !larp_shader::emit::host_ray_queries() && !std::env::var("LARP_SCREEN_PROBE_RAYS").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
+/// Whether a dispatch of `hash` is replaced by our clears and not recorded (`crate::draw`).
+pub(crate) fn replaced(hash: &str) -> bool {
+    probe_rays_off() && PROBES.contains(&hash) && GIVEN_UP.get().is_none()
+}
+
+/// Clears the images the probes' temporal resolve writes.
+fn clear_probe_outs(list: &HostList, state: &mut crate::draw::State) {
+    if GIVEN_UP.get().is_some() {
+        return;
+    }
+    let outs: Vec<_> = PROBE_OUTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for (weak, format) in outs {
+        if let Some(target) = weak.upgrade()
+            && clearable(format)
+        {
+            scale_pass(list, state, &target, format, 0.0, false);
+        }
+    }
+}
+
 fn reflections_cleared() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
