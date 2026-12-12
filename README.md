@@ -14,6 +14,10 @@ and the [CHANGELOG](CHANGELOG.md).
 copy of the game. It is not affiliated with or endorsed by the game's
 developer or publisher.
 
+[![Discord](https://img.shields.io/badge/Discord-LumeGX-5865F2?logo=discord&logoColor=white)](https://discord.gg/Yhd4Q4PBFr)
+
+**Join the [LumeGX Discord server](https://discord.gg/Yhd4Q4PBFr)** for help, bug reports, performance talk and release news (English and Portuguese).
+
 ---
 
 ## Documentation Hub
