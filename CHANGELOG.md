@@ -5,6 +5,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### From larpcity/larp (picked, 12/12/2026)
+Tested on an RX 5700 XT (city and motel saves) in a build with all of them:
+- **Fewer emulated console instructions and waits** (CPU): `monitorx`/`mwaitx` patched in place where
+  the processor lacks them (11b82f7, 3d84911, a02c300), `insertq` run natively where it first faults
+  (#5559, d540178; #5616, db509d5; #4362, 3b2ba02), and the title's fence spin at `+0x4FB0AD0` waits on
+  its address (#4477, 25234f6; 25 ms timeout, #5602, dc60746). In the city the frame's preparation fell
+  from 5.9 to 2.6 ms; the fence wait timed out 7 times in a run.
+- **Cheaper command recording on the card**: redundant global barriers merged per `Barrier` call
+  (17cbb1e), the layer's read-only root SRVs `DATA_STATIC_WHILE_SET_AT_EXECUTE` (#5497, 6ba21c8),
+  reset command allocators kept on their thread (#5573, 1a0ed80), and AMD root signatures with every
+  stage's root constants first and unused stages denied (#5401, gamingwithhomie/larp 4f8d3968;
+  `LARP_ROOT_CONSTANTS_FIRST=0`, `LARP_ROOT_DENY_UNUSED=0`). About +1 fps in the heaviest city
+  scenes. Every root signature changes, so the pipeline cache is rebuilt once.
+- **Shader translation fixes**: the VOP3 CMPX execution mask (#2068), `_g16` image addresses and
+  `ds_wrap` operands (#3641), RDNA2 bitwise abs/neg, `v_cvt_rpi_i32_f32` rounding, `v_interp_*_f16`
+  modifiers and `image_get_lod` (#2095), f16 interpolation destinations (#4584), inline floats of
+  16-bit and 64-bit operands (#4916, #5918), the least level of cube samples with gradients (#3832),
+  and SCC on signed overflow (#1837). In the first city run with them, lighting looked markedly
+  better and the windows' artifacts were gone. Every program is translated again once.
+
 ### Added
 - **Counts by the title's render phase** (11/12/2026, diagnostics): `LARP_PHASE_COUNTS=1` prints per frame each
   phase's draws, mesh dispatches, indirect executions and dispatches, its recording threads' time and the part
