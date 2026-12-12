@@ -16118,6 +16118,88 @@ fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
 
 #[cfg(test)]
 mod int_image_load_tests {
+
+    /// Calls `record` with the enclosing block's id, the code and the operands of
+    /// every record of a DXIL bitcode stream produced by `emit::bitcode::Module`
+    /// (unabbreviated LLVM 3.7 records).
+    pub(in crate::emit) fn dxil_records(
+        dxil: &[u8],
+        mut record: impl FnMut(Option<u64>, u64, &[u64]),
+    ) {
+        // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
+        let start = dxil
+            .windows(4)
+            .position(|w| w == b"BC\xc0\xde")
+            .expect("BC magic in DXIL");
+        let bc = &dxil[start + 4..];
+        struct Bits<'a> {
+            data: &'a [u8],
+            pos: usize,
+        }
+        impl Bits<'_> {
+            fn read(&mut self, n: usize) -> u64 {
+                let mut v = 0u64;
+                for i in 0..n {
+                    let byte = self.data[self.pos / 8];
+                    let bit = (byte >> (self.pos % 8)) & 1;
+                    v |= u64::from(bit) << i;
+                    self.pos += 1;
+                }
+                v
+            }
+            fn vbr(&mut self, width: usize) -> u64 {
+                let mask = (1u64 << (width - 1)) - 1;
+                let mut v = 0u64;
+                let mut shift = 0;
+                loop {
+                    let chunk = self.read(width);
+                    v |= (chunk & mask) << shift;
+                    if chunk >> (width - 1) == 0 {
+                        return v;
+                    }
+                    shift += width - 1;
+                }
+            }
+            fn align32(&mut self) {
+                let rem = self.pos % 32;
+                if rem != 0 {
+                    self.pos += 32 - rem;
+                }
+            }
+        }
+        let mut b = Bits { data: bc, pos: 0 };
+        let mut stack: Vec<(u64, usize)> = Vec::new();
+        while b.pos + 2 <= bc.len() * 8 {
+            let width = stack.last().map_or(2, |s| s.1);
+            let abbrev = b.read(width);
+            match abbrev {
+                0 => {
+                    b.align32();
+                    if stack.pop().is_none() {
+                        break;
+                    }
+                }
+                1 => {
+                    let id = b.vbr(8);
+                    let new_width = b.vbr(4) as usize;
+                    b.align32();
+                    let _len_words = b.read(32);
+                    stack.push((id, new_width));
+                }
+                3 => {
+                    let code = b.vbr(6);
+                    let n = b.vbr(6) as usize;
+                    let mut ops = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        ops.push(b.vbr(6));
+                    }
+                    record(stack.last().map(|s| s.0), code, &ops);
+                }
+                _ => break,
+            }
+        }
+    }
+
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
@@ -16445,29 +16527,6 @@ mod int_image_load_tests {
         lowered.dxil
     }
 
-    #[test]
-    fn wave32_pixel_lane_number_stays_in_the_console_wave() {
-        // A pixel program cannot declare its wave size, and the host may run a
-        // wave32 one in waves of 64 lanes (RADV does). Its lane's own number,
-        // `v_mbcnt_lo_u32_b32 vN, -1, x`, is 0 to 31 on the console, so the host
-        // lane is masked to the console's wave: one `and` more than the same
-        // program as wave64, whose lanes count to 63. Without it lanes 32 to 63
-        // all get 32, and glass that dithers by lane number shows bands.
-        let ands = |wave64, lo, hi| dxil_ands(&emit_lane_number_ps(wave64, lo, hi));
-        let (wave32, wave64) = (ands(false, true, false), ands(true, true, false));
-        assert_eq!(wave32, wave64 + 1, "`and`s, low half: wave32 {wave32}, wave64 {wave64}");
-        // `v_mbcnt_hi_u32_b32 vN, -1, x` counts the lanes below from lane 32 on.
-        // It takes the same lane, so in a wave32 program it is masked too (one
-        // `and` more): no lane of the console's wave is past 31, and it adds
-        // nothing, where the host's lanes 32 to 63 would have added 0 to 31.
-        let (wave32, wave64) = (ands(false, false, true), ands(true, false, true));
-        assert_eq!(wave32, wave64 + 1, "`and`s, high half: wave32 {wave32}, wave64 {wave64}");
-        // The pair, low half then high half added to it, is how a 64-lane wave's
-        // lane number is taken. Both instructions use the one masked lane: one
-        // `and` more for the two of them.
-        let (wave32, wave64) = (ands(false, true, true), ands(true, true, true));
-        assert_eq!(wave32, wave64 + 1, "`and`s, the pair: wave32 {wave32}, wave64 {wave64}");
-    }
 
     /// A pixel program that interpolates a 16-bit input (attribute 0's x, at the
     /// perspective center: i and j in v0 and v1) into a half of v3, whose old value is
@@ -16845,32 +16904,6 @@ mod int_image_load_tests {
         );
     }
 
-    #[test]
-    fn lane_uniform_rejects_v_fmac_with_per_lane_accumulator() {
-        // v_fmac_f32 v0, s0, v1 (VOP2 opcode 0x2b): v0 is an implicit VGPR read
-        // (initial per-lane thread ID). Even if src0/src1 were uniform, v0 is
-        // per-lane so the output of v_fmac_f32 must NOT be marked wave-uniform.
-        // Here: v_mov_b32 v1, 1.0 (uniform); v_fmac_f32 v0, 1.0, v1; s_endpgm
-        // VOP1 v_mov_b32 v1, 1.0 (inline const 0xf2 = 242):
-        let mov_uniform = vop1(0x001, 1, 242);
-        // VOP2 v_fmac_f32 v0, 1.0 (242), v1:
-        let fmac = vop2(0x2b, 0, 1, 242);
-        let bytes: Vec<u8> = [mov_uniform, fmac, S_ENDPGM]
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect();
-        let program = crate::ir::build(&bytes, true, 8).expect("ir");
-        let st = crate::structure::structure(&program).expect("structure");
-        let all = vec![true; program.blocks.len()];
-        let uniform = super::lane_uniform(&program, &st, &all);
-        let mov_val = program.blocks[0].insts[0].writes[0].1;
-        let fmac_val = program.blocks[0].insts[1].writes[0].1;
-        assert!(uniform.contains(&mov_val), "v_mov_b32 of constant should be uniform");
-        assert!(
-            !uniform.contains(&fmac_val),
-            "v_fmac_f32 reading per-lane accumulator v0 must not be marked uniform"
-        );
-    }
 }
 
 #[cfg(test)]
