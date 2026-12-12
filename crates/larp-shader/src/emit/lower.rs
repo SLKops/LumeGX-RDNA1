@@ -6842,13 +6842,14 @@ impl<'a> Lower<'a> {
         let el = if primitive { &self.s.prims[id] } else { &self.s.outputs[id] };
         let row = el.row.ok_or("mesh records: an output without a register")?;
         let component = super::mesh_records::MeshRecordLayout::component(row, el.col + col);
-        let (first, stride) = layout.slice(primitive);
+        let (_, stride) = layout.slice(primitive);
         if component >= stride {
             return Err("mesh records: an output past its signature's rows");
         }
-        let (first, stride) = (self.s.m.i32(first + component), self.s.m.i32(stride));
-        let step = self.s.m.bin(block, Bin::Mul, index, stride);
-        let at = self.s.m.bin(block, Bin::Add, first, step);
+        // Component-major, so neighbouring threads store side by side.
+        let (first, count) = layout.plane(primitive);
+        let plane = self.s.m.i32(first + component * count);
+        let at = self.s.m.bin(block, Bin::Add, plane, index);
         self.record_store(block, at, &[x]);
         Ok(())
     }
