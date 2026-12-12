@@ -117,6 +117,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if ((has_count & 128u) != 0) {
         if (id.x == 0) {
             alloc[0] = rb;
+            // (where this batch started, for its high-water mark in budget word 11)
+            alloc[1] = rb;
         }
         return;
     }
@@ -341,6 +343,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                     uint was;
                     InterlockedAdd(budget[10], 1u, was);
                 } else {
+                    uint was;
+                    InterlockedMax(budget[11], off + size - alloc[1], was);
                     lo = ring_lo + off;
                     hi = ring_hi + (lo < ring_lo ? 1u : 0u);
                 }
