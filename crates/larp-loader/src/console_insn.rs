@@ -28,7 +28,13 @@
 //! The decoding, the bit-field arithmetic, the loop's arithmetic and the
 //! patch's bytes touch no Windows interface; the rest is compiled for Windows
 //! only.
+//!
+//! `insertq` with immediates is not emulated past its first execution at a
+//! site: it becomes a call to native code ([`insertq_thunk`]).
 
+mod insertq_thunk;
+
+use crate::insn_counts::Kind;
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU32};
@@ -153,6 +159,22 @@ enum Field {
 }
 
 impl Op {
+    /// The kind [`crate::insn_counts`] counts it as (`LARP_INSN_COUNTS`).
+    fn counted(self) -> Kind {
+        match self {
+            Op::Clzero { .. } => Kind::Clzero,
+            Op::ZeroLoop { .. } => Kind::ZeroLoop,
+            Op::Rdpru => Kind::Rdpru,
+            Op::Rdpid { .. } => Kind::Rdpid,
+            Op::Monitorx => Kind::Monitorx,
+            Op::Mwaitx => Kind::Mwaitx,
+            Op::Clwb { .. } => Kind::Clwb,
+            Op::Extrq { .. } => Kind::Extrq,
+            Op::Insertq { .. } => Kind::Insertq,
+            Op::Replaced | Op::Patched { .. } => Kind::Replaced,
+        }
+    }
+
     /// The name in the log, and the bit that says it was logged once.
     fn kind(self) -> (&'static str, u32) {
         match self {
@@ -666,8 +688,8 @@ static ZEROED: AtomicU64 = AtomicU64::new(0);
 /// The kinds of [`Op`] logged once, by [`Op::kind`]'s bits.
 #[cfg(windows)]
 static LOGGED: AtomicU32 = AtomicU32::new(0);
-/// A thread is replacing a `clwb` (see [`jump_over`]) or patching a wait
-/// ([`patch_wait`]).
+/// A thread is replacing a `clwb` (see [`jump_over`]), patching a wait
+/// ([`patch_wait`]) or replacing an `insertq` ([`insertq_thunk`]).
 #[cfg(windows)]
 static REPLACING: AtomicBool = AtomicBool::new(false);
 
@@ -676,6 +698,7 @@ static REPLACING: AtomicBool = AtomicBool::new(false);
 /// that has them they never fault) and [`PATCH_WAITS`] is not off.
 #[cfg(windows)]
 pub(crate) fn configure() {
+    insertq_thunk::configure();
     use std::arch::x86_64::__cpuid;
     // CPUID 8000_0001h ECX bit 29: MONITORX and MWAITX; the extended leaf is
     // read only when the processor says it has it.
@@ -730,12 +753,14 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         if retry_undecoded(PATCHING.load(Relaxed), replacing, WAIT_SITES.find(rip)) {
             return -1;
         }
-        return 0;
+        // An `insertq` this thread faulted on became a call meanwhile: run it.
+        return if insertq_thunk::resumes(rip) { -1 } else { 0 };
     };
     // SAFETY: forwarded from the caller.
     if !unsafe { apply(ctx, op, decoded.next) } {
         return 0;
     }
+    crate::insn_counts::note(op.counted(), rip);
     let (name, bit) = op.kind();
     if LOGGED.fetch_or(bit, Relaxed) & bit == 0 {
         tracing::debug!(
@@ -833,6 +858,7 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             let len = next.saturating_sub(ctx.Rip) as usize;
             // SAFETY: the instruction's bytes, which the processor fetched.
             let replaced = unsafe { jump_over(ctx.Rip, len) };
+            crate::insn_counts::note(if replaced { Kind::ClwbPatched } else { Kind::ClwbKept }, ctx.Rip);
             // One that stays faults at every execution, and the title
             // writes whole buffers back with a loop of them: the caller
             // does such a loop in one exception, so it is left to the
@@ -861,6 +887,10 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             };
         }
         Op::Insertq { dst, src, field } => {
+            if let Field::Immediate { len, index } = field {
+                // SAFETY: the instruction the processor ran, ending at `next`.
+                unsafe { insertq_thunk::patch(ctx.Rip, next, dst, src, len, index) };
+            }
             // SAFETY: as above.
             let xmm = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let Some(&s) = xmm.get(src) else { return false };
