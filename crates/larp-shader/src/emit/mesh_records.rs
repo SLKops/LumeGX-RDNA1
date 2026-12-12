@@ -46,6 +46,20 @@ pub const SLOT_MESH_RECORDS: u8 = 247;
 /// all three at the group's vertex 0: no area.
 pub const SLOT_MESH_INDICES: u8 = 246;
 
+/// Root UAV whose first dword is the byte offset of the dispatch's records in the records buffer.
+/// Lets batched executions run without a root argument.
+pub const SLOT_MESH_PLACE: u8 = 245;
+
+/// `at` plus the records' place.
+pub(crate) fn place_added(s: &mut Shader, block: usize, at: V) -> V {
+    let handle = s.root_uav_handle(SLOT_MESH_PLACE);
+    let (byte, undef, mask, align) = (s.m.i32(0), s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4));
+    let loaded = s.op(block, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[handle, byte, undef, mask, align]);
+    let f = s.m.extract(block, loaded, 0);
+    let place = s.m.cast(block, Cast::Bitcast, f, s.t.i32);
+    s.m.bin(block, Bin::Add, at, place)
+}
+
 /// Dwords of a record before the primitives' indices: the two counts and two unused.
 const HEADER_DWORDS: u32 = 4;
 
@@ -328,6 +342,7 @@ pub fn mesh_records_vs(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> Result<H
     let (vertex, group) = (id(&mut s, 0), id(&mut s, 1));
     let bytes = s.m.i32(layout.record_bytes());
     let record = s.m.bin(entry, Bin::Mul, group, bytes);
+    let record = place_added(&mut s, entry, record);
     let at_dword = |s: &mut Shader, b: usize, dword: V| {
         let four = s.m.i32(4);
         let off = s.m.bin(b, Bin::Mul, dword, four);
@@ -458,7 +473,7 @@ pub fn mesh_records_vs(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> Result<H
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
-        root_uavs: vec![SLOT_MESH_RECORDS],
+        root_uavs: vec![SLOT_MESH_RECORDS, SLOT_MESH_PLACE],
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
         half_accesses: 0,
@@ -528,6 +543,7 @@ pub fn mesh_records_vs_indexed(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> 
     let v = s.m.bin(entry, Bin::Sub, id, first);
     let bytes = s.m.i32(layout.record_bytes());
     let record = s.m.bin(entry, Bin::Mul, group, bytes);
+    let record = place_added(&mut s, entry, record);
     let four = s.m.i32(4);
     let counts_at = s.m.i32(layout.counts_at() * 4);
     let counts_at = s.m.bin(entry, Bin::Add, record, counts_at);
@@ -614,7 +630,7 @@ pub fn mesh_records_vs_indexed(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> 
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
-        root_uavs: vec![SLOT_MESH_RECORDS],
+        root_uavs: vec![SLOT_MESH_RECORDS, SLOT_MESH_PLACE],
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
         half_accesses: 0,
@@ -696,7 +712,7 @@ mod tests {
         let l = MeshRecordLayout::new(&out, &[], 64, 126).unwrap();
         assert!(l.indexable());
         let vs = mesh_records_vs_indexed(&l, None).unwrap();
-        assert_eq!(vs.root_uavs, [SLOT_MESH_RECORDS]);
+        assert_eq!(vs.root_uavs, [SLOT_MESH_RECORDS, SLOT_MESH_PLACE]);
         #[cfg(windows)]
         if let Ok(mut v) = super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()) {
             let mut copy = vs.dxil.clone();
@@ -713,7 +729,7 @@ mod tests {
         let out = vec![el("SV_Position", 0, 3, 9, 0, 0, 4), el("TEXCOORD", 0, 0, 9, 1, 0, 3)];
         let l = MeshRecordLayout::new(&out, &[], 128, 128).unwrap();
         let vs = mesh_records_vs(&l, None).unwrap();
-        assert_eq!(vs.root_uavs, [SLOT_MESH_RECORDS]);
+        assert_eq!(vs.root_uavs, [SLOT_MESH_RECORDS, SLOT_MESH_PLACE]);
         #[cfg(windows)]
         if let Ok(mut v) = super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()) {
             let mut copy = vs.dxil.clone();

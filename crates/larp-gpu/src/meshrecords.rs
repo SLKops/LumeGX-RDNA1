@@ -28,12 +28,53 @@ unsafe impl Send for Records {}
 // SAFETY: as above; nothing here changes after it is made.
 unsafe impl Sync for Records {}
 
-/// Bytes of the buffer: `LARP_MESH_RECORDS_MB` (16 to 1024), else 128 MiB (64 before: in play31
+pub(crate) const DIRECT_ROWS: u32 = 65_536;
+
+/// Dispatch arguments `[k, 1, 1]` for every k, so a direct dispatch can be run as an indirect one.
+pub(crate) struct DirectArgs(pub(crate) ID3D12Resource);
+// SAFETY: a buffer nothing writes after it is made; D3D12 resources are free-threaded.
+unsafe impl Send for DirectArgs {}
+// SAFETY: as above.
+unsafe impl Sync for DirectArgs {}
+
+/// The [`DirectArgs`] table. `LARP_MESH_DIRECT_BATCH=0` turns direct dispatch batching off.
+pub(crate) fn direct_args() -> Option<&'static DirectArgs> {
+    static MADE: OnceLock<Option<DirectArgs>> = OnceLock::new();
+    MADE.get_or_init(|| {
+        if std::env::var("LARP_MESH_DIRECT_BATCH").is_ok_and(|v| v.trim() == "0") {
+            return None;
+        }
+        let host = crate::host::host()?;
+        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, u64::from(DIRECT_ROWS) * 12)?;
+        crate::host::name(&buffer, || "mesh records: direct dispatch arguments".to_owned());
+        // SAFETY: `data` maps the whole new buffer, DIRECT_ROWS rows of three u32.
+        let rows = unsafe { std::slice::from_raw_parts_mut(data.cast::<u32>(), DIRECT_ROWS as usize * 3) };
+        for (k, row) in rows.chunks_exact_mut(3).enumerate() {
+            row.copy_from_slice(&[k as u32, 1, 1]);
+        }
+        Some(DirectArgs(buffer))
+    })
+    .as_ref()
+}
+
+/// Bytes of the whole buffer (both halves with [`halves_on`]).
+fn bytes() -> u64 {
+    if halves_on() { 2 * half_bytes() } else { half_bytes() }
+}
+
+/// Split the records buffer in two halves that batches take in turn, so a batch doesn't have to
+/// wait for the previous batch's draws. `LARP_MESH_HALVES=0` turns it off.
+pub(crate) fn halves_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_MESH_HALVES").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Bytes of one half (or the whole buffer): `LARP_MESH_RECORDS_MB` (16 to 1024), else 128 MiB (64 before: in play31
 /// on an RX 5700 XT a quarter of the street's parts were records' extra parts, run whether their
 /// groups were there or not, which 128 MiB left out, play32: its compute passes 11.5 to 5.2 ms a
 /// frame, the whole card's 70 to 59). A part of a dispatch
 /// takes as many groups as fit.
-fn bytes() -> u64 {
+fn half_bytes() -> u64 {
     let mb = std::env::var("LARP_MESH_RECORDS_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -400,6 +441,52 @@ pub(crate) fn batch_signature(root: &ID3D12RootSignature, param: u32, draw: bool
             None
         }
     }
+}
+
+/// Command signature for a batched dispatch or draw with no root argument. If the device refuses
+/// it, batches fall back to the signatures with one.
+pub(crate) fn plain_signature(draw: bool) -> Option<ID3D12CommandSignature> {
+    static MADE: OnceLock<[Option<ID3D12CommandSignature>; 2]> = OnceLock::new();
+    MADE.get_or_init(|| {
+        let make = |draw: bool| {
+            let arg = D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: if draw { D3D12_INDIRECT_ARGUMENT_TYPE_DRAW } else { D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH },
+                ..Default::default()
+            };
+            let desc = D3D12_COMMAND_SIGNATURE_DESC {
+                ByteStride: crate::indirect::BATCH_RECORD_BYTES as u32,
+                NumArgumentDescs: 1,
+                pArgumentDescs: &arg,
+                NodeMask: 0,
+            };
+            let mut s: Option<ID3D12CommandSignature> = None;
+            // SAFETY: a description of one argument and no root signature.
+            let r = unsafe { crate::host::host()?.device.CreateCommandSignature(&desc, None, &mut s) };
+            if let Err(e) = r {
+                tracing::warn!(%e, draw, "mesh records: no signature without a root argument, batches set the place as one");
+            }
+            s
+        };
+        [make(false), make(true)]
+    })[usize::from(draw)]
+    .clone()
+}
+
+/// Barrier between a batch's clamps and its passes, which read the place words.
+pub(crate) fn clamp_to_records(list: &crate::host::HostList) {
+    let b = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_VERTEX_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &b },
+    };
+    // SAFETY: an open list.
+    unsafe { list.list7.Barrier(&[group]) };
 }
 
 /// A global barrier from compute shading to compute shading (unordered

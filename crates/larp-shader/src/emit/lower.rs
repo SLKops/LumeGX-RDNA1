@@ -6865,6 +6865,7 @@ impl<'a> Lower<'a> {
                 let bytes = self.s.m.i32(bytes);
                 let entry = self.s.entry;
                 let b = self.s.m.bin(entry, Bin::Mul, group, bytes);
+                let b = super::mesh_records::place_added(&mut self.s, entry, b);
                 self.record_base = Some(b);
                 b
             }

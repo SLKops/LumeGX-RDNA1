@@ -910,6 +910,7 @@ impl HostPipeline {
                         !(slot == larp_shader::emit::SLOT_FAULTS
                             || slot == larp_shader::emit::SLOT_MESH_RECORDS
                             || slot == larp_shader::emit::SLOT_MESH_INDICES
+                            || slot == larp_shader::emit::SLOT_MESH_PLACE
                             || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
                             || crate::rt::is_positions_slot(slot))
                     } else {
