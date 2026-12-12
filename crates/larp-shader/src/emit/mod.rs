@@ -186,6 +186,46 @@ pub fn loop_report() -> bool {
     })
 }
 
+/// Native float forms on AMD hosts (max/min, fract, med3 clamps), on unless
+/// `LARP_AMD_NATIVE_FLOAT=0`. The shader cache keys on [`host_native_float`].
+pub fn amd_native_float() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_AMD_NATIVE_FLOAT").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Whether the native float forms are in use on this host.
+pub fn host_native_float() -> bool {
+    lower::native_float()
+}
+
+/// Sign test in place of the wrap test on raw read offsets. On unless `LARP_SHIFT_SIGN_TEST=0`.
+/// The shader cache keys on it.
+pub fn shift_sign_test() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_SHIFT_SIGN_TEST").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// No 2 GB clamp on buffer offsets on AMD hosts. On unless `LARP_RAW_UNCLAMPED=0`.
+/// The shader cache keys on it.
+pub fn raw_unclamped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_RAW_UNCLAMPED").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Multi-dword scalar buffer loads read up to four dwords at a time. On unless `LARP_LOAD_X4=0`.
+/// The shader cache keys on it.
+pub fn load_x4() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_LOAD_X4").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// `LARP_LEGACY_MUL_PLAIN=1` translates every `v_mul_legacy_f32` as a plain multiply. Faster,
+/// but `0 * inf` gives NaN where the console gives 0. The shader cache keys on it.
+pub fn legacy_mul_plain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_LEGACY_MUL_PLAIN").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a

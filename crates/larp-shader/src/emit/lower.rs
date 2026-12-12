@@ -2188,6 +2188,12 @@ fn lane_constant_masks(st: &Structured) -> bool {
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// On AMD, use the host's own max/min, fract and med3 forms where they match the console's
+/// (both are RDNA). See [`super::amd_native_float`].
+pub(super) fn native_float() -> bool {
+    HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed) && super::amd_native_float()
+}
+
 /// Tells the translator whether the host GPU is AMD (`VendorId == 0x1002`),
 /// enabling AMD-only workarounds (such as BVH builder atomic UAV fences)
 /// without affecting NVIDIA GPUs.
@@ -5203,6 +5209,10 @@ impl<'a> Lower<'a> {
     }
 
     fn as_float(&mut self, x: V) -> V {
+        // Keep constants as float constants so later code can see them.
+        if let Some(bits) = self.s.m.int_value(x) {
+            return self.s.m.f32(bits as u32);
+        }
         self.s.m.cast(self.cur, Cast::Bitcast, x, self.s.t.f32)
     }
 
@@ -5297,6 +5307,17 @@ impl<'a> Lower<'a> {
                 self.as_float(x)
             }
         };
+        // Apply modifiers to a constant directly.
+        if let Some(c) = self.s.m.f32_value(f) {
+            let mut bits = c.to_bits();
+            if v.abs >> k & 1 != 0 {
+                bits &= 0x7fff_ffff;
+            }
+            if v.neg >> k & 1 != 0 {
+                bits ^= 0x8000_0000;
+            }
+            return Ok(self.s.m.f32(bits));
+        }
         if v.abs >> k & 1 != 0 {
             f = self.unary(6, f);
         }
@@ -5377,6 +5398,9 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        if native_float() {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -5543,6 +5567,25 @@ impl<'a> Lower<'a> {
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
+        // A clamp between two constants: min(max(v, low), high).
+        if native_float() {
+            let k = [a, b, third].map(|x| self.s.m.f32_value(x));
+            let clamp = match k {
+                [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
+                [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
+                [Some(x), Some(y), None] => Some((third, a, b, x, y)),
+                _ => None,
+            };
+            if let Some((v, p, q, x, y)) = clamp
+                && !x.is_nan()
+                && !y.is_nan()
+                && x != y
+            {
+                let (low, high) = if x < y { (p, q) } else { (q, p) };
+                let t = self.binary(35, v, low);
+                return self.binary(36, t, high);
+            }
+        }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
@@ -5565,6 +5608,10 @@ impl<'a> Lower<'a> {
     fn fract(&mut self, a: V, threshold: f32, below_one: f32) -> V {
         let c = self.cur;
         let r = self.unary(22, a);
+        // The host's 32-bit fract never reaches 1.0 either.
+        if native_float() && below_one == f32::from_bits(0x3F7F_FFFF) {
+            return r;
+        }
         let limit = self.s.m.f32(threshold.to_bits());
         let k = self.s.m.f32(below_one.to_bits());
         let over = self.s.m.cmp(c, pred::OGE, r, limit);
@@ -5619,10 +5666,26 @@ impl<'a> Lower<'a> {
     /// where the host's compare flushes it), and there `x × x` is +0 too (a denormal's
     /// square is below half the least denormal, so +0 to nearest whether the host
     /// flushes or not); everywhere else the legacy product is the plain one.
+    ///
+    /// A constant factor needs no test: 0 gives +0, and a finite non-zero `k` gives `x * k + 0`
+    /// in one mad, which matches the legacy result for every `x`.
     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
         let c = self.cur;
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
+        }
+        if super::legacy_mul_plain() {
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
+        for (x, k) in [(a, b), (b, a)] {
+            match self.s.m.f32_value(k) {
+                Some(f) if f == 0.0 => return self.s.m.f32(0),
+                Some(f) if f.is_finite() => {
+                    let zero = self.s.m.f32(0);
+                    return self.fmad(x, k, zero);
+                }
+                _ => {}
+            }
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
@@ -8951,26 +9014,8 @@ impl<'a> Lower<'a> {
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
             let mut raw = Vec::new();
-            for k in 0..count {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    b,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
+            let b = self.cur;
+            for x in self.raw_dwords(b, h, addr, shift, count) {
                 raw.push((x, zero));
             }
             let raw = self.end_guarded(at, &raw);
@@ -8995,25 +9040,7 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            for k in 0..count {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
+            for (k, x) in self.raw_dwords(c, h, addr, shift, count).into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -10571,6 +10598,32 @@ impl<'a> Lower<'a> {
         self.as_int(f)
     }
 
+    /// `count` dwords of the raw view `h` from byte `addr`, read up to four at a time like the
+    /// console's `s_buffer_load_dwordx4/x8/x16` (AMD's driver didn't merge single-dword reads).
+    fn raw_dwords(&mut self, b: usize, h: V, addr: V, shift: Option<V>, count: u32) -> Vec<V> {
+        let group = if super::load_x4() { 4 } else { 1 };
+        let mut out = Vec::new();
+        let mut k = 0;
+        while k < count {
+            let n = group.min(count - k);
+            let off = self.s.m.i32(4 * k);
+            let a = self.s.m.bin(b, Bin::Add, addr, off);
+            let a = match shift {
+                Some(shift) => self.shifted(a, shift),
+                None => a,
+            };
+            let mask = self.s.m.i8(((1u32 << n) - 1) as u8);
+            let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+            let r = self.s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, a, u, mask, al]);
+            for j in 0..n {
+                let x = self.s.m.extract(b, r, j);
+                out.push(self.as_int(x));
+            }
+            k += n;
+        }
+        out
+    }
+
     /// The byte offset `off` through a raw view that begins `shift` bytes
     /// early, in the current block: `off + shift`, or `off` itself where the
     /// sum passes 2^32. An offset of 2^32 - 4, say (an element below index
@@ -10579,7 +10632,15 @@ impl<'a> Lower<'a> {
     fn shifted(&mut self, off: V, shift: V) -> V {
         let c = self.cur;
         let biased = self.s.m.bin(c, Bin::Add, off, shift);
-        let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
+        // A sign test on the offset is enough: offsets of 2^31 and up are past the 2 GB clamp
+        // anyway, and below that the sum can't wrap. AMD's compiler turned the wrap test into a
+        // per-lane add with carry.
+        let wrapped = if super::shift_sign_test() {
+            let zero = self.s.m.i32(0);
+            self.s.m.cmp(c, pred::SLT, off, zero)
+        } else {
+            self.s.m.cmp(c, pred::IULT, biased, shift)
+        };
         self.s.m.select(c, wrapped, off, biased)
     }
 
@@ -17225,6 +17286,28 @@ mod scalar_scc_tests {
 {want}",
                 u8::from(overflow)
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod legacy_mul_tests {
+    /// `x * k + 0` gives the legacy product for every finite non-zero constant `k`.
+    #[test]
+    fn a_constant_factor_mad_is_the_legacy_product() {
+        let legacy = |a: f32, b: f32| if a == 0.0 || b == 0.0 { 0.0f32 } else { a * b };
+        let xs = [0.0f32, -0.0, 1.0, -2.5, 1e-30, -1e-30, 3.4e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::MIN_POSITIVE];
+        let ks = [1.0f32, -1.0, 0.5, 255.0, -3.0e-5, 1e30, f32::MIN_POSITIVE];
+        for x in xs {
+            for k in ks {
+                let want = legacy(x, k);
+                for got in [x.mul_add(k, 0.0), x * k + 0.0] {
+                    let same = got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan());
+                    // An underflow to zero may keep its sign.
+                    let underflow = got == 0.0 && want == 0.0 && x != 0.0;
+                    assert!(same || underflow, "{x} * {k}: {got} vs {want}");
+                }
+            }
         }
     }
 }

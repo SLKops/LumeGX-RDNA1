@@ -418,6 +418,17 @@ impl Module {
         self.constant(ty, Const::Aggregate(ids))
     }
 
+    /// The value of a 32-bit float constant; `None` for anything else.
+    pub fn f32_value(&self, v: V) -> Option<f32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(x) => Some(f32::from_bits(x as u32)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The value of an integer constant; `None` for anything else.
     pub fn int_value(&self, v: V) -> Option<i64> {
         match v {

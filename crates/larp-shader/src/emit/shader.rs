@@ -521,7 +521,11 @@ impl Shader {
         // is bounded as before.
         let mut bounded_stack = [V::Const(0); 16];
         let bounded_heap: Vec<V>;
+        // AMD's driver bounds every buffer access itself (reads past the view give zeros), so the
+        // clamp only costs a min per access and blocks load merging there.
+        let clamp = !(super::raw_unclamped() && super::lower::host_is_amd());
         let args = match opcode {
+            _ if !clamp => args,
             // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
             // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
             // the first coordinate.

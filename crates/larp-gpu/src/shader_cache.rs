@@ -125,6 +125,17 @@ fn host_values(hash: &mut blake3::Hasher) {
         hash.update(&[0]);
     }
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+    if larp_shader::emit::host_native_float() {
+        hash.update(b"LARP_AMD_NATIVE_FLOAT=1");
+    }
+    hash.update(&[
+        u8::from(larp_shader::emit::shift_sign_test()),
+        u8::from(larp_shader::emit::raw_unclamped()),
+        u8::from(larp_shader::emit::load_x4()),
+    ]);
+    if larp_shader::emit::legacy_mul_plain() {
+        hash.update(b"LARP_LEGACY_MUL_PLAIN=1");
+    }
 }
 
 /// The digest (hex) of this host's translation settings ([`host_values`]):
