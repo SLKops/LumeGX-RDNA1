@@ -59,6 +59,10 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_PRELOAD_THREADS` | `low`, `medium`, `high`, `max`, `<1..32>` | `high` (75%) | Worker thread count for background shader/pipeline compilation. |
 | `LARP_PIPELINE_WAIT_MS` | `<ms>` (e.g. `8`) | `0` (off) | Opt-in per-frame wait budget (ms) for non-lasting graphics pipelines to eliminate shader-compilation hitches while driving. |
 | `LARP_ROOT_CONSTANTS_FIRST` | `0`, `1` | `1` on AMD | AMD cards only. Every stage's root constants come before all root views in the title's root signatures; `0` gives the old order (#5401).
+| `LARP_MESH_BATCH_STENCIL` | `0`, `1` | `1` | `0`: a stencil reference change ends the mesh records batch again. |
+| `LARP_MESH_DIRECT_BATCH` | `0`, `1` | `1` | `0`: direct mesh dispatches no longer join the mesh records batch. |
+| `LARP_MESH_HALVES` | `0`, `1` | `1` | `0`: one records buffer, every batch waits for the one before. |
+| `LARP_MESH_CLAMP_FOLD` | `0`, `1` | `1` | `0`: one clamp dispatch per batched record. |
 | `LARP_ROOT_DENY_UNUSED` | `0`, `1` | `1` on AMD | AMD cards only. Graphics root signatures deny the stages a pipeline lacks; `0` keeps them all visible (#5401).
 | `LARP_LANGUAGE` | `auto`, `en`, `de`, `fr`, `pl`, `tr`, `zh-CN`, `zh-TW` | `auto` (OS UI) | UI/overlay/CLI language (also switchable live in the `F10` menu or via `--lang`). |
 | `LARP_DSTORAGE_WORKERS` | `<1..64>` | logical cores (the LumeGX launcher: 4 on 5 to 8 logical cores) | Worker thread count for DirectStorage decompression. |
