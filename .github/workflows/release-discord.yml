@@ -52,6 +52,10 @@ jobs:
           # release notes: drop the anchor navigation line, which does not work in Discord
           body = re.sub(r"^\[[^\n]*\]\(#[^\n]*\n", "", rel["body"] or "", flags=re.M).strip()
           body = re.sub(r"^# [^\n]*\n+", "", body)
+          # English only: keep the "## English" section when the notes have one
+          en = re.search(r"^## English[^\n]*\n(.*?)(?=^## (?!#)|\Z)", body, flags=re.M | re.S)
+          if en:
+              body = en.group(1).strip()
           parts = chunks(body) or ["(no notes)"]
           kind = "Pre-release" if rel["isPrerelease"] else "Release"
           for i, part in enumerate(parts):
