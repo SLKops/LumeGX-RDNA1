@@ -380,20 +380,23 @@ pub(crate) fn after_compute(list: &crate::host::HostList, r: &Records, other: Op
 }
 
 /// The most indirect mesh executions run as records gathered into one batch
-/// (`LARP_MESH_RECORDS_BATCH`, 0 to 1024, else 32; 0: none, each runs at
+/// (`LARP_MESH_RECORDS_BATCH`, 0 to 1024, else 128; 0: none, each runs at
 /// once): their clamps, then their compute passes, then their draws, with
 /// four barriers a batch instead of two or three an execution
 /// (`crate::draw::State::flush_mesh`). Each record's groups take a place in
 /// the records' buffer the clamp gives (`crate::indirect`
 /// `mesh_records_batch_args`); a record the buffer has no room left for in
 /// its batch runs empty, which the frame report says.
+///
+/// 128 by default: with 32, two thirds of the batches in the city ended only because they were
+/// full. At 128 the largest batch took about 62 MB of a 128 MB half; 256 overflowed now and then.
 pub(crate) fn batch_size() -> usize {
     static SIZE: OnceLock<usize> = OnceLock::new();
     *SIZE.get_or_init(|| {
         let n = std::env::var("LARP_MESH_RECORDS_BATCH")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .map_or(32, |n| n.min(1024));
+            .map_or(128, |n| n.min(1024));
         tracing::info!(n, "mesh records: indirect executions gathered into batches of at most this many (LARP_MESH_RECORDS_BATCH)");
         n
     })
