@@ -1391,6 +1391,11 @@ impl App {
         self.picker_card(ui, "console", "console", "console_note", true);
         self.picker_card(ui, "language", "game_language", "game_language_note", true);
         self.picker_card(ui, "prompts", "prompts", "prompts_note", true);
+        let mut skip_intro = self.s.on("skip_intro");
+        card(ui, self.t("skip_intro"), self.t("skip_intro_note"), true, |ui| {
+            ui.checkbox(&mut skip_intro, "");
+        });
+        self.s.set("skip_intro", if skip_intro { "on" } else { "off" });
         head(ui, self.t("grp_status"), false);
         self.status(ui);
     }
