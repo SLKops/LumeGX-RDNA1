@@ -379,6 +379,7 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     };
     let bin = &layer.bin;
     set(&mut e, "LARP_GAME_DIR", s.get("game_dir").trim().to_owned());
+    set(&mut e, "LARP_SKIP_INTRO", if s.on("skip_intro") { "1" } else { "0" }.into());
     set(&mut e, "LARP_DATA_DIR", layer.home.join("data").display().to_string());
     set(&mut e, "LARP_CACHE_DIR", layer.home.join("cache").display().to_string());
     if let Some(r) = &layer.replace {
@@ -754,6 +755,23 @@ mod tests {
         assert_eq!(storage_workers(4), None);
         assert_eq!(storage_workers(12), None);
         assert_eq!(storage_workers(0), None);
+    }
+
+    #[test]
+    fn skip_intro_is_opt_in_and_extra_can_override_it() {
+        let d = scratch("skip-intro");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::default();
+        for files_written in [false, true] {
+            for (setting, extra, expected) in [("off", "", "0"), ("on", "", "1"), ("on", "LARP_SKIP_INTRO=0", "0"), ("off", "LARP_SKIP_INTRO=1", "1")] {
+                s.set("skip_intro", setting);
+                s.set("extra", extra);
+                let e = environment(&s, &layer, files_written, "20260101-000000");
+                let values: Vec<_> = e.iter().filter(|(k, _)| k == "LARP_SKIP_INTRO").map(|(_, v)| v.as_str()).collect();
+                assert_eq!(values, vec![expected]);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
