@@ -5,6 +5,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.0.8-beta.1] - 2026-12-13
+
+- Reuse bounded per-thread mesh argument storage and skip unchanged bindings within a pass.
+- Adapt ambient lighting and exposure in interiors on cards without ray queries.
+- Report FPS, draws and frame costs over the entire reporting window.
+- Add an optional four-core, 16 GB launcher profile and separate lighting and CPU controls.
+- Allow a stable release to replace its corresponding beta without offering older builds.
+
+[Instalação e opções da beta](docs/beta-1.0.8.md)
+
+## [1.0.7] - 2026-12-11
+
 ### Added
 - **Counts by the title's render phase** (11/12/2026, diagnostics): `LARP_PHASE_COUNTS=1` prints per frame each
   phase's draws, mesh dispatches, indirect executions and dispatches, its recording threads' time and the part

@@ -7,7 +7,7 @@ pub enum Lang {
     Pt,
 }
 
-static EN: [(&str, &str); 250] = [
+static EN: [(&str, &str); 262] = [
     ("agility_missing", "missing (required)"),
     ("all_pipes", "Make every known pipeline at the start"),
     ("all_pipes_note", "Fewer hitches; a slower start and more memory"),
@@ -25,6 +25,18 @@ static EN: [(&str, &str); 250] = [
     ("b_update", "Update to v{0}"),
     ("b_yes", "Yes"),
     ("b_zip", "Make zip"),
+    ("beta_apply", "Apply"),
+    ("beta_keep", "Keep F10"),
+    ("beta_light", "Interior lighting"),
+    ("beta_light_note", "Lift dark rooms on cards without ray tracing"),
+    ("beta_lod", "World detail (LOD)"),
+    ("beta_lod_note", "0.5 reduces distant detail. Keep F10 preserves your choice."),
+    ("beta_profile", "16 GB profile · 4 cores"),
+    ("beta_profile_note", "Series S, Balanced, LOD 0.5, 2500 MB, 5 workers, batch 32, reuse and lighting on, frame generation off"),
+    ("beta_reuse", "Reuse mesh state"),
+    ("beta_reuse_note", "Reuse CPU buffers and skip repeated draw settings"),
+    ("beta_workers", "Recording threads"),
+    ("beta_workers_note", "Try 5 on a four-core CPU"),
     ("browse", "Browse..."),
     ("browse_desc", "The folder with game_scarlett_master.exe (your own copy of the game)"),
     ("budget", "Streaming budget"),
@@ -260,7 +272,7 @@ static EN: [(&str, &str); 250] = [
     ("xess_missing", "not there: Get it (73 MB) for the Intel XeSS frame generation choices"),
 ];
 
-static PT: [(&str, &str); 250] = [
+static PT: [(&str, &str); 262] = [
     ("agility_missing", "faltando (obrigatório)"),
     ("all_pipes", "Criar todos os pipelines conhecidos na abertura"),
     ("all_pipes_note", "Menos engasgos; abre mais devagar e usa mais memória"),
@@ -278,6 +290,18 @@ static PT: [(&str, &str); 250] = [
     ("b_update", "Atualizar para v{0}"),
     ("b_yes", "Sim"),
     ("b_zip", "Gerar zip"),
+    ("beta_apply", "Aplicar"),
+    ("beta_keep", "Manter F10"),
+    ("beta_light", "Iluminação de interiores"),
+    ("beta_light_note", "Clareia ambientes escuros em placas sem ray tracing"),
+    ("beta_lod", "Detalhe do cenário (LOD)"),
+    ("beta_lod_note", "0,5 reduz detalhes distantes. Manter F10 preserva sua escolha."),
+    ("beta_profile", "Perfil de 16 GB · 4 núcleos"),
+    ("beta_profile_note", "Series S, Balanceado, LOD 0,5, 2500 MB, 5 threads, lote 32, reuso e luz ativos, sem geração de quadros"),
+    ("beta_reuse", "Reuso de estado das malhas"),
+    ("beta_reuse_note", "Reaproveita buffers na CPU e evita configurações repetidas"),
+    ("beta_workers", "Threads de gravação"),
+    ("beta_workers_note", "Use 5 em processadores de quatro núcleos"),
     ("browse", "Procurar..."),
     ("browse_desc", "A pasta com o game_scarlett_master.exe (a sua cópia do jogo)"),
     ("budget", "Orçamento de streaming"),

@@ -110,9 +110,8 @@ fn update_now(root: &paths::Root) -> i32 {
             return 1;
         }
     };
-    let mine = update::version_of(&root.version);
     println!("installed {}, latest {}", root.version, release.version_text());
-    if !mine.is_some_and(|m| release.version > m) {
+    if !update::newer_stable(&root.version, release.version) {
         println!("up to date");
         return 0;
     }

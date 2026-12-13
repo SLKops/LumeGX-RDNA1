@@ -191,7 +191,31 @@ fn source(hdr: bool) -> String {
         u8::from(hdr),
         u8::from(!hdr)
     );
-    options + &NIS_MAIN.replacen("#include \"NIS_Scaler.h\"", NIS_SCALER, 1)
+    let shader = options + &NIS_MAIN.replacen("#include \"NIS_Scaler.h\"", NIS_SCALER, 1);
+    if !hdr {
+        return shader;
+    }
+    // Glass is composited after deferred lighting. Roll off only the HDR
+    // peaks at the existing final store, preserving alpha and colour ratios.
+    shader.replace(
+        "NVTEX_STORE(out_texture, dstCoord, NVCLAMP(op));",
+        r"if (reserved0 > 0.0) {
+            float peak = max(op.r, max(op.g, op.b));
+            float excess = max(peak - 1.15, 0.0);
+            float mapped = 1.15 + excess / (1.0 + 0.55 * excess);
+            op.rgb *= lerp(1.0, mapped / max(peak, 1.15), reserved0);
+        }
+        NVTEX_STORE(out_texture, dstCoord, NVCLAMP(op));",
+    )
+}
+
+#[test]
+fn daylight_rolloff_reaches_only_the_hdr_sharpen_store() {
+    // Catch vendor header updates that rename or move the final store.
+    let hdr = source(true);
+    let sharpen = hdr.split_once("void NVSharpen(").unwrap().1;
+    assert!(sharpen.contains("if (reserved0 > 0.0)"));
+    assert!(!source(false).contains("if (reserved0 > 0.0)"));
 }
 
 /// What the pass records with: the heap of its views, the root signature,
@@ -413,7 +437,10 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     let desc = unsafe { output.GetDesc() };
     let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
     let (width, height) = (desc.Width as u32, desc.Height);
-    let constants = config(strength, width, height, hdr);
+    let mut constants = config(strength, width, height, hdr);
+    if hdr {
+        constants.reserved[0] = crate::ambient::daylight_weight();
+    }
     let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let read = D3D12_SHADER_RESOURCE_VIEW_DESC {

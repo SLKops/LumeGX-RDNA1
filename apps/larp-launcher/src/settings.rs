@@ -38,6 +38,10 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("pipelines_all", "off"),
     ("pipeline_wait", "off"),
     ("mesh_batch", "32"),
+    ("cpu_reuse", "on"),
+    ("interior_light", "on"),
+    ("cpu_workers", "auto"),
+    ("world_lod", "keep"),
     ("extra", ""),
     ("close_on_play", "on"),
     ("last_tab", "game"),
@@ -71,6 +75,18 @@ impl Settings {
     pub fn set(&mut self, key: &str, value: impl Into<String>) {
         if let Some(slot) = self.values.iter_mut().find(|(k, _)| *k == key) {
             slot.1 = value.into();
+        }
+    }
+
+    /// One click changes only these choices. Each remains editable.
+    pub fn apply_16gb(&mut self) {
+        let mode = if self.get("upscaler").starts_with("dlss ") { "dlss balanced" } else { "fsr balanced" };
+        for (key, value) in [
+            ("console", "series-s"), ("stream_budget", "2500"), ("upscaler", mode),
+            ("world_lod", "0.5"), ("frame_generation", "off"), ("mesh_batch", "32"),
+            ("cpu_workers", "5"), ("cpu_reuse", "on"), ("interior_light", "on"),
+        ] {
+            self.set(key, value);
         }
     }
 

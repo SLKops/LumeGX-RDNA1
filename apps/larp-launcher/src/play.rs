@@ -130,6 +130,9 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
         file.push(("frame_generation", "off".into()));
     }
     file.push(("exposure", exposure(s.get("exposure"))));
+    if matches!(s.get("world_lod"), "0.5" | "default") {
+        file.push(("lod_scale", s.get("world_lod").into()));
+    }
     file.push(("texture_detail", s.get("texture_detail").into()));
     file.push(("first_person", s.get("first_person").into()));
     // The F10 menu keeps its own switch in the same file and applies it over LARP_MNK: the
@@ -258,6 +261,9 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
     }
     if let Some(v) = get(&file, "frame_rate").filter(|v| matches!(*v, "30" | "40" | "60")) {
         put(s, "frame_rate", v.to_owned());
+    }
+    if s.get("world_lod") != "keep" && let Some(v) = get(&file, "lod_scale") {
+        put(s, "world_lod", if matches!(v, "0.5" | "default") { v } else { "keep" }.to_owned());
     }
     match (get(&file, "upscaler"), get(&file, "upscaler_mode")) {
         (Some(up @ ("fsr" | "dlss")), Some(mode)) if mode_of(&format!("x {mode}"), "x ").is_some() => {
@@ -479,6 +485,17 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     // Mesh records gathered into batches (`LARP_MESH_RECORDS_BATCH`; 32 is the layer's own).
     if matches!(s.get("mesh_batch"), "64" | "128") {
         set(&mut e, "LARP_MESH_RECORDS_BATCH", s.get("mesh_batch").into());
+    }
+    if s.on("cpu_reuse") {
+        set(&mut e, "LARP_MESH_REUSE_ARGS", "1".into());
+        set(&mut e, "LARP_MESH_SKIP_BINDS", "1".into());
+    }
+    if s.on("interior_light") {
+        set(&mut e, "LARP_AMBIENT_DAYLIGHT", "1".into());
+        set(&mut e, "LARP_AMBIENT_ROOMS", "1".into());
+    }
+    if s.get("cpu_workers") == "5" {
+        set(&mut e, "LARP_SUBRENDER_WORKERS", "5".into());
     }
     for piece in s.get("extra").split(';') {
         let Some((name, value)) = piece.split_once('=') else { continue };
@@ -744,6 +761,32 @@ mod tests {
         assert_eq!(get("LARP_XESS_FG"), Some("3"));
         assert_eq!(get("LARP_XESS_PATH"), Some(xess.display().to_string().as_str()));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn beta_profile_preserves_user_choices_until_applied() {
+        let d = scratch("beta");
+        let layer = layer_in(&d, true, false);
+        let mut s = Settings::default();
+        s.set("upscaler", "dlss quality");
+        s.set("resolution", "1920x1080");
+        assert!(!menu_choices(&s, Some(&layer)).0.iter().any(|(k, _)| *k == "lod_scale"));
+        s.apply_16gb();
+        assert_eq!(s.get("upscaler"), "dlss balanced");
+        assert_eq!(s.get("resolution"), "1920x1080");
+        let file = menu_choices(&s, Some(&layer)).0;
+        for pair in [("lod_scale", "0.5"), ("upscaler_mode", "balanced"), ("frame_generation", "off")] {
+            assert!(file.contains(&(pair.0, pair.1.into())));
+        }
+        let env = environment(&s, &layer, true, "");
+        for key in ["LARP_AMBIENT_ROOMS", "LARP_AMBIENT_DAYLIGHT", "LARP_MESH_REUSE_ARGS", "LARP_MESH_SKIP_BINDS"] {
+            assert!(env.contains(&(key.into(), "1".into())));
+        }
+        assert!(env.contains(&("LARP_SUBRENDER_WORKERS".into(), "5".into())));
+        assert!(!env.iter().any(|(k, _)| k.contains("ALTERNATE") || k.contains("DEFER_PIPELINE")));
+        s.set("cpu_reuse", "off");
+        s.set("interior_light", "off");
+        assert!(!environment(&s, &layer, true, "").iter().any(|(k, _)| k.starts_with("LARP_AMBIENT") || k == "LARP_MESH_REUSE_ARGS" || k == "LARP_MESH_SKIP_BINDS"));
     }
 
     #[test]

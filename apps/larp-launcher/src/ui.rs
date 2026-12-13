@@ -705,6 +705,8 @@ impl App {
                 .map(|v| ((*v).to_owned(), if *v == "1.0" { format!("{} ({})", self.num(v), t("v_sens_default")) } else { self.num(v) }))
                 .collect(),
             "audio_lock" => vec![("auto".into(), t("v_auto")), ("on".into(), t("v_on")), ("off".into(), t("v_off"))],
+            "cpu_workers" => vec![("auto".into(), t("v_default")), ("5".into(), "5".into())],
+            "world_lod" => vec![("keep".into(), t("beta_keep")), ("default".into(), t("v_default")), ("0.5".into(), "0.5".into())],
             "mesh_batch" => vec![("32".into(), format!("32 ({})", t("v_default"))), ("64".into(), "64".into()), ("128".into(), "128".into())],
             "pipeline_wait" => vec![("off".into(), t("v_off_f")), ("4".into(), "4 ms".into()), ("8".into(), "8 ms".into()), ("16".into(), "16 ms".into())],
             _ => Vec::new(),
@@ -895,9 +897,8 @@ impl App {
         if let Check::Checking(rx) = &self.check
             && let Ok(r) = rx.try_recv()
         {
-            let mine = update::version_of(&self.root.version);
             self.check = match r {
-                Ok(Some(rel)) if mine.is_some_and(|m| rel.version > m) => Check::New(rel),
+                Ok(Some(rel)) if update::newer_stable(&self.root.version, rel.version) => Check::New(rel),
                 Ok(_) => Check::Latest,
                 Err(e) => Check::Failed(e),
             };
@@ -1587,7 +1588,14 @@ impl App {
         } else if !up.ends_with(" native") && up != "game taa" {
             banner(ui, self.t("upscaling_note"), false);
         }
+        self.toggle_card(ui, "interior_light", "beta_light", "beta_light_note", true);
+        self.picker_card(ui, "world_lod", "beta_lod", "beta_lod_note", true);
         head(ui, self.t("grp_memory"), false);
+        card(ui, self.t("beta_profile"), self.t("beta_profile_note"), true, |ui| {
+            if button(ui, self.t("beta_apply"), false, 104.0, 32.0).clicked() {
+                self.s.apply_16gb();
+            }
+        });
         self.picker_card(ui, "texture_detail", "texture", "texture_note", true);
         self.picker_card(ui, "stream_budget", "budget", "budget_note", true);
     }
@@ -1614,6 +1622,8 @@ impl App {
         self.toggle_card(ui, "pipelines_all", "all_pipes", "all_pipes_note", true);
         self.picker_card(ui, "pipeline_wait", "wait", "wait_note", true);
         head(ui, self.t("grp_draws"), false);
+        self.toggle_card(ui, "cpu_reuse", "beta_reuse", "beta_reuse_note", true);
+        self.picker_card(ui, "cpu_workers", "beta_workers", "beta_workers_note", true);
         self.picker_card(ui, "mesh_batch", "mesh_batch", "mesh_batch_note", true);
         head(ui, self.t("grp_extra"), false);
         let mut extra = self.s.get("extra").to_owned();

@@ -25,6 +25,8 @@ use crate::object::This;
 use crate::pipeline::host::{HostPipeline, MeshRecords};
 use crate::tablefill::Described;
 
+mod reuse;
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -473,11 +475,29 @@ fn records_param(p: &HostPipeline) -> Option<u32> {
 ///
 /// # Safety
 /// An open list with the root signature the arguments were sent under set.
-unsafe fn replay_args(l: &ID3D12GraphicsCommandList, compute: bool, args: &[Had], skip: Option<u32>) {
+/// Any prior item must be the last one emitted on this pass with the same
+/// signature and heaps. The indirect command itself replaces its records UAV.
+unsafe fn replay_args(
+    l: &ID3D12GraphicsCommandList,
+    compute: bool,
+    args: &[Had],
+    skip: Option<u32>,
+    prior: Option<&DeferredMesh>,
+) {
     let steps = crate::meshsteps::on();
+    let previous = prior.map(|p| if compute {
+        (&p.compute_args, Some(p.records_cs), p.base)
+    } else {
+        (&p.graphics_args, p.records_vs, None)
+    });
     for (param, h) in args.iter().enumerate() {
         let param = param as u32;
         if h.kind == 0 || Some(param) == skip {
+            continue;
+        }
+        if let Some((old, indirect, base)) = previous
+            && unchanged_arg(h, param, old, indirect, base)
+        {
             continue;
         }
         // SAFETY: the caller's.
@@ -523,8 +543,16 @@ fn replay_step(compute: bool, kind: u8) -> crate::meshsteps::Step {
     [[G_RA_SRV, G_RA_CBV, G_RA_UAV, G_RA_TABLE, G_RA_CONST], [C_RA_SRV, C_RA_CBV, C_RA_UAV, C_RA_TABLE, C_RA_CONST]][usize::from(compute)][k]
 }
 
-/// `LARP_MESH_STEPS`: whether two root arguments are the same call (`words`: the constants of
-/// `a`, with the dword `zeroed` in them as the group base left it).
+/// Compare only the state that survived the previous ExecuteIndirect. A group
+/// base is written after the captured constants, even when their replay was skipped.
+fn unchanged_arg(a: &Had, param: u32, old: &[Had], indirect: Option<u32>, base: Option<(u32, u32)>) -> bool {
+    if Some(param) == indirect || a.kind == 0 {
+        return false;
+    }
+    let Some(b) = old.get(param as usize) else { return false };
+    same_arg(a, b, base.filter(|&(p, _)| p == param).map(|(_, d)| d))
+}
+
 fn same_arg(a: &Had, b: &Had, zeroed: Option<u32>) -> bool {
     if a.kind != b.kind {
         return false;
@@ -532,11 +560,14 @@ fn same_arg(a: &Had, b: &Had, zeroed: Option<u32>) -> bool {
     if a.kind != Arg::Constants as u8 {
         return a.value == b.value;
     }
-    let mut w = b.words.clone();
-    if let Some(d) = zeroed.and_then(|d| w.get_mut(d as usize)) {
-        *d = 0;
+    if a.words.len() != b.words.len() {
+        return false;
     }
-    a.words == w
+    if let Some(d) = zeroed && (d as usize) < b.words.len() {
+        let i = d as usize;
+        return a.words[i] == 0 && a.words[..i] == b.words[..i] && a.words[i + 1..] == b.words[i + 1..];
+    }
+    a.words == b.words
 }
 
 /// `LARP_MESH_STEPS`: the counters of what a replayed item sets again that the item before had set.
@@ -575,11 +606,7 @@ fn mesh_replay_compare(compute: bool, it: &DeferredMesh, prev: Option<&DeferredM
         let (pargs, pskip, pbase) = if compute { (&p.compute_args, Some(p.records_cs), p.base) } else { (&p.graphics_args, p.records_vs, None) };
         // (what the item before left: its records' parameter is the indirect command's, its group
         // base's dword zeroed)
-        if Some(param) == pskip {
-            continue;
-        }
-        let zeroed = pbase.filter(|b| b.0 == param).map(|b| b.1);
-        if pargs.get(param as usize).is_some_and(|ph| same_arg(h, ph, zeroed)) {
+        if unchanged_arg(h, param, pargs, pskip, pbase) {
             // (the "same" counter follows its counter)
             // SAFETY: `Ctr` is a `usize` enum and each of these counters is followed by its "same".
             add(unsafe { std::mem::transmute::<usize, Ctr>(c as usize + 1) }, 1);
@@ -5929,10 +5956,7 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| self.program_text("indirect mesh"));
         crate::meshsteps::lap(crate::meshsteps::Step::D_NOTE);
-        let compute_args = self.sent.had[1].clone();
-        crate::meshsteps::lap(crate::meshsteps::Step::D_HAD_C);
-        let graphics_args = self.sent.had[0].clone();
-        crate::meshsteps::lap(crate::meshsteps::Step::D_HAD_G);
+        let (compute_args, graphics_args) = reuse::capture(&self.sent.had);
         let item = DeferredMesh {
             cs: (r.cs.pso.clone(), r.cs.root.clone()),
             draw: r.draw.then(|| (p.pso.clone(), p.root.clone())),
@@ -6005,7 +6029,8 @@ impl State {
         crate::meshsteps::flush_begin(why, self.deferred.len());
         let _ctx = crate::meshsteps::enter(2);
         let mut laps = crate::census::Laps::start();
-        let items = std::mem::take(&mut self.deferred);
+        let mut items = std::mem::take(&mut self.deferred);
+        let skip_binds = reuse::skip_binds();
         let Some(buffer) = crate::meshrecords::records() else {
             return;
         };
@@ -6073,12 +6098,15 @@ impl State {
                     prev_sig = sig;
                     skip();
                 }
-                replay_args(l, true, &it.compute_args, Some(it.records_cs));
+                let prior = prev.filter(|_| skip_binds && same_root);
+                replay_args(l, true, &it.compute_args, Some(it.records_cs), prior);
                 if let Some((param, dword)) = it.base {
                     l.SetComputeRoot32BitConstant(param, 0, dword);
                 }
                 lap(Step::C_BASE);
-                l.SetPipelineState(&it.cs.0);
+                if !prior.is_some_and(|p| p.cs.0.as_raw() == it.cs.0.as_raw()) {
+                    l.SetPipelineState(&it.cs.0);
+                }
                 lap(Step::C_PSO);
                 note_batched(list, it, "compute");
                 l.ExecuteIndirect(signature, 1, res, *at, None, 0);
@@ -6119,8 +6147,11 @@ impl State {
                     prev_sig = sig;
                     skip();
                 }
-                replay_args(l, false, &it.graphics_args, Some(param));
-                l.SetPipelineState(pso);
+                let prior = prev.filter(|_| skip_binds && same_root);
+                replay_args(l, false, &it.graphics_args, Some(param), prior);
+                if !prior.is_some_and(|p| p.draw.as_ref().is_some_and(|(old, _)| old.as_raw() == pso.as_raw())) {
+                    l.SetPipelineState(pso);
+                }
                 lap(Step::G_PSO);
                 note_batched(list, it, "draw");
                 l.ExecuteIndirect(signature, 1, res, *at + crate::indirect::BATCH_DRAW_AT, None, 0);
@@ -6143,6 +6174,7 @@ impl State {
         // records' buffer again (`State::records_place`: as a list's first part).
         self.records_ring = (0, 0);
         lap(Step::F_TAIL);
+        reuse::recycle(&mut items);
         drop(items);
         drop(args);
         lap(Step::F_DROP);

@@ -16,6 +16,15 @@ pub fn version_of(text: &str) -> Option<(u32, u32, u32)> {
     p.next().is_none().then_some((a, b, c))
 }
 
+/// The stable channel may replace a beta of the same version, never a
+/// newer beta with an older stable. Release tags themselves stay strict.
+pub fn newer_stable(installed: &str, stable: (u32, u32, u32)) -> bool {
+    if let Some((base, n)) = installed.trim().split_once("-beta.") {
+        return n.parse::<u32>().is_ok() && version_of(base).is_some_and(|v| stable >= v);
+    }
+    version_of(installed).is_some_and(|v| stable > v)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
     pub version: (u32, u32, u32),
@@ -163,6 +172,16 @@ pub fn tidy(root: &Root) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_channel_respects_beta_versions() {
+        assert!(!newer_stable("1.0.8-beta.1", (1, 0, 7)));
+        assert!(newer_stable("1.0.8-beta.1", (1, 0, 8)));
+        assert!(newer_stable("1.0.8-beta.1", (1, 1, 0)));
+        assert!(!newer_stable("1.0.8", (1, 0, 8)));
+        assert!(!newer_stable("bad", (1, 1, 0)));
+        assert!(release_of_tag("v1.0.8-beta.1").is_none());
+    }
 
     #[test]
     fn versions_and_tags() {
