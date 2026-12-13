@@ -12,6 +12,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   batch; the records buffer is split in two halves so only every other batch waits; and a batch's
   clamps run in one dispatch per argument buffer. Each part can be turned off (see
   `docs/environment-variables.md`).
+- **Up to 128 mesh executions a batch** (12/12/2026), up from 32. In the city most batches ended
+  only because they were full. The largest batch took 62 MB of its 128 MB half. About +1.5 to
+  +2.5 fps in the heaviest scenes on an RX 5700 XT.
+- **Fog local lights and screen probe rays left out on cards without ray tracing** (12/12/2026):
+  the probe rays all miss there, and the fog's lamp glow cost about 4.3 ms a frame.
+  `LARP_FOG_LOCAL_LIGHTS=1` and `LARP_SCREEN_PROBE_RAYS=1` keep them.
+- **Cheaper shader forms on AMD** (12/12/2026): a legacy multiply by a constant is one exact
+  multiply-add, constants stay float constants, AMD's own max/min, fract and clamp, a sign test
+  on raw offsets, no 2 GB offset clamp, and four-dword buffer loads. Shaders are translated again
+  once.
+- `LARP_MESH_STEPS` now names what ended each mesh batch, and `LARP_CARD_TIMES` reports the most
+  records-buffer bytes one batch took.
 
 ### From larpcity/larp (picked, 12/12/2026)
 - Loader: `monitorx`/`mwaitx` patched in place, `insertq` run natively (#5559, #5616, #4362), and
