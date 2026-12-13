@@ -1,0 +1,75 @@
+name: Release to Discord
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to announce
+        required: true
+
+jobs:
+  announce:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Post release notes and README intro
+        env:
+          WEBHOOK: ${{ secrets.DISCORD_RELEASES_WEBHOOK }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          gh release view "$TAG" --json tagName,name,url,body,isPrerelease > release.json
+          python3 - <<'PY'
+          import json, os, re, urllib.request
+
+          rel = json.load(open("release.json"))
+          hook = os.environ["WEBHOOK"] + "?wait=true"
+
+          def post(embed):
+              req = urllib.request.Request(
+                  hook,
+                  data=json.dumps({"username": "LumeGX", "embeds": [embed]}).encode(),
+                  headers={"Content-Type": "application/json", "User-Agent": "lumegx-release-bot"},
+              )
+              urllib.request.urlopen(req).read()
+
+          def chunks(text, size=3800):
+              out, cur = [], ""
+              for line in text.splitlines(keepends=True):
+                  if len(cur) + len(line) > size and cur:
+                      out.append(cur); cur = ""
+                  while len(line) > size:
+                      out.append(line[:size]); line = line[size:]
+                  cur += line
+              if cur.strip():
+                  out.append(cur)
+              return out
+
+          # release notes: drop the anchor navigation line, which does not work in Discord
+          body = re.sub(r"^\[[^\n]*\]\(#[^\n]*\n", "", rel["body"] or "", flags=re.M).strip()
+          body = re.sub(r"^# [^\n]*\n+", "", body)
+          parts = chunks(body) or ["(no notes)"]
+          kind = "Pre-release" if rel["isPrerelease"] else "Release"
+          for i, part in enumerate(parts):
+              embed = {"description": part, "color": 0xE67E22 if rel["isPrerelease"] else 0x2ECC71}
+              if i == 0:
+                  embed["title"] = f"{kind}: {rel['name'] or rel['tagName']}"
+                  embed["url"] = rel["url"]
+              post(embed)
+
+          # README: the intro that explains what the project is
+          readme = open("README.md", encoding="utf-8").read()
+          intro = readme.split("\n---", 1)[0]
+          intro = re.sub(r"^#[^\n]*\n+", "", intro).strip()
+          intro = re.sub(r"\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)\n*", "", intro).strip()
+          post({
+              "title": "About LumeGX",
+              "url": "https://github.com/" + os.environ.get("GITHUB_REPOSITORY", ""),
+              "description": intro[:3900],
+              "color": 0x5865F2,
+          })
+          PY
