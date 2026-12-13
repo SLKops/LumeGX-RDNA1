@@ -16,7 +16,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - name: Post release notes and README intro
+      - name: Post a release summary
         env:
           WEBHOOK: ${{ secrets.DISCORD_RELEASES_WEBHOOK }}
           GH_TOKEN: ${{ github.token }}
@@ -49,31 +49,28 @@ jobs:
                   out.append(cur)
               return out
 
-          # release notes: drop the anchor navigation line, which does not work in Discord
-          body = re.sub(r"^\[[^\n]*\]\(#[^\n]*\n", "", rel["body"] or "", flags=re.M).strip()
-          body = re.sub(r"^# [^\n]*\n+", "", body)
-          # English only: keep the "## English" section when the notes have one
+          # summary: English section, its first line and the bold leads of "What improved"
+          body = rel["body"] or ""
           en = re.search(r"^## English[^\n]*\n(.*?)(?=^## (?!#)|\Z)", body, flags=re.M | re.S)
-          if en:
-              body = en.group(1).strip()
-          parts = chunks(body) or ["(no notes)"]
+          body = (en.group(1) if en else body).strip()
+          first = next((l.strip() for l in body.splitlines() if l.strip() and not l.startswith("#")), "")
+          sec = re.search(r"^### (What improved|What's new|What.s new|Changes|Highlights)[^\n]*\n(.*?)(?=^### |\Z)",
+                          body, flags=re.M | re.S | re.I)
+          lines = []
+          for l in (sec.group(2) if sec else "").splitlines():
+              lead = re.match(r"^(\s*[-*]\s+)?\*\*(.+?)\*\*", l)
+              if lead:
+                  lines.append(("    ◦ " if lead.group(1) else "• ") + lead.group(2).rstrip(".:"))
+          if not lines:
+              lines = [re.sub(r"\s+", " ", body)[:600] + "…"]
           kind = "Pre-release" if rel["isPrerelease"] else "Release"
-          for i, part in enumerate(parts):
-              embed = {"description": part, "color": 0xE67E22 if rel["isPrerelease"] else 0x2ECC71}
-              if i == 0:
-                  embed["title"] = f"{kind}: {rel['name'] or rel['tagName']}"
-                  embed["url"] = rel["url"]
-              post(embed)
-
-          # README: the intro that explains what the project is
-          readme = open("README.md", encoding="utf-8").read()
-          intro = readme.split("\n---", 1)[0]
-          intro = re.sub(r"^#[^\n]*\n+", "", intro).strip()
-          intro = re.sub(r"\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)\n*", "", intro).strip()
+          desc = first + "\n\n**What's new**\n" + "\n".join(lines)
+          desc += f"\n\n📥 [Download and full notes]({rel['url']})"
           post({
-              "title": "About LumeGX",
-              "url": "https://github.com/" + os.environ.get("GITHUB_REPOSITORY", ""),
-              "description": intro[:3900],
-              "color": 0x5865F2,
+              "title": f"{kind}: {rel['name'] or rel['tagName']}",
+              "url": rel["url"],
+              "description": desc[:4000],
+              "color": 0xE67E22 if rel["isPrerelease"] else 0x2ECC71,
+              "footer": {"text": "LumeGX · native PC port for AMD RDNA 1 GPUs · bring your own game copy"},
           })
           PY
