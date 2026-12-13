@@ -7,7 +7,7 @@ pub enum Lang {
     Pt,
 }
 
-static EN: [(&str, &str); 262] = [
+static EN: &[(&str, &str)] = &[
     ("agility_missing", "missing (required)"),
     ("all_pipes", "Make every known pipeline at the start"),
     ("all_pipes_note", "Fewer hitches; a slower start and more memory"),
@@ -26,13 +26,15 @@ static EN: [(&str, &str); 262] = [
     ("b_yes", "Yes"),
     ("b_zip", "Make zip"),
     ("beta_apply", "Apply"),
+    ("beta_defer", "Defer mesh pipelines"),
+    ("beta_defer_note", "Set pipelines when the batch runs. Turn off if geometry disappears"),
     ("beta_keep", "Keep F10"),
     ("beta_light", "Interior lighting"),
     ("beta_light_note", "Lift dark rooms on cards without ray tracing"),
     ("beta_lod", "World detail (LOD)"),
     ("beta_lod_note", "0.5 reduces distant detail. Keep F10 preserves your choice."),
     ("beta_profile", "16 GB profile · 4 cores"),
-    ("beta_profile_note", "Series S, Balanced, LOD 0.5, 2500 MB, 5 workers, batch 32, reuse and lighting on, frame generation off"),
+    ("beta_profile_note", "Balanced (DLSS if installed), LOD 0.5, 2500 MB, 5 workers, textures -1, borderless, 30 FPS cap, frame generation off"),
     ("beta_reuse", "Reuse mesh state"),
     ("beta_reuse_note", "Reuse CPU buffers and skip repeated draw settings"),
     ("beta_workers", "Recording threads"),
@@ -272,7 +274,7 @@ static EN: [(&str, &str); 262] = [
     ("xess_missing", "not there: Get it (73 MB) for the Intel XeSS frame generation choices"),
 ];
 
-static PT: [(&str, &str); 262] = [
+static PT: &[(&str, &str)] = &[
     ("agility_missing", "faltando (obrigatório)"),
     ("all_pipes", "Criar todos os pipelines conhecidos na abertura"),
     ("all_pipes_note", "Menos engasgos; abre mais devagar e usa mais memória"),
@@ -291,13 +293,15 @@ static PT: [(&str, &str); 262] = [
     ("b_yes", "Sim"),
     ("b_zip", "Gerar zip"),
     ("beta_apply", "Aplicar"),
+    ("beta_defer", "Adiar pipelines de malhas"),
+    ("beta_defer_note", "Aplica os pipelines ao executar o lote. Desative se a geometria sumir"),
     ("beta_keep", "Manter F10"),
     ("beta_light", "Iluminação de interiores"),
     ("beta_light_note", "Clareia ambientes escuros em placas sem ray tracing"),
     ("beta_lod", "Detalhe do cenário (LOD)"),
     ("beta_lod_note", "0,5 reduz detalhes distantes. Manter F10 preserva sua escolha."),
     ("beta_profile", "Perfil de 16 GB · 4 núcleos"),
-    ("beta_profile_note", "Series S, Balanceado, LOD 0,5, 2500 MB, 5 threads, lote 32, reuso e luz ativos, sem geração de quadros"),
+    ("beta_profile_note", "Balanceado (DLSS se instalado), LOD 0,5, 2500 MB, 5 threads, texturas -1, sem bordas, limite de 30 FPS, sem geração de quadros"),
     ("beta_reuse", "Reuso de estado das malhas"),
     ("beta_reuse_note", "Reaproveita buffers na CPU e evita configurações repetidas"),
     ("beta_workers", "Threads de gravação"),
@@ -540,8 +544,8 @@ static PT: [(&str, &str); 262] = [
 /// The text of `key` in `lang` (the key itself where it has none, so that a missing one shows).
 pub fn text(lang: Lang, key: &str) -> &'static str {
     let table: &[(&str, &str)] = match lang {
-        Lang::En => &EN,
-        Lang::Pt => &PT,
+        Lang::En => EN,
+        Lang::Pt => PT,
     };
     match table.binary_search_by(|e| e.0.cmp(key)) {
         Ok(i) => table[i].1,

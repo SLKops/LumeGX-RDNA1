@@ -271,7 +271,7 @@ pub struct App {
 impl App {
     pub fn new(root: Root, lang_arg: Option<String>, page_arg: Option<usize>) -> App {
         let first_open = !root.ini().is_file();
-        let loaded = Settings::load(&root.ini());
+        let loaded = play::load_settings(&root.ini(), root.layer.as_ref());
         // What the F10 menu changed in the game's files since the last PLAY (saved as the
         // launcher's own at the first frame: `saved` is the file as it was).
         let mut s = loaded.clone();
@@ -1593,7 +1593,7 @@ impl App {
         head(ui, self.t("grp_memory"), false);
         card(ui, self.t("beta_profile"), self.t("beta_profile_note"), true, |ui| {
             if button(ui, self.t("beta_apply"), false, 104.0, 32.0).clicked() {
-                self.s.apply_16gb();
+                self.s.apply_16gb(play::dlss_runs(self.root.layer.as_ref()));
             }
         });
         self.picker_card(ui, "texture_detail", "texture", "texture_note", true);
@@ -1623,6 +1623,7 @@ impl App {
         self.picker_card(ui, "pipeline_wait", "wait", "wait_note", true);
         head(ui, self.t("grp_draws"), false);
         self.toggle_card(ui, "cpu_reuse", "beta_reuse", "beta_reuse_note", true);
+        self.toggle_card(ui, "mesh_defer", "beta_defer", "beta_defer_note", true);
         self.picker_card(ui, "cpu_workers", "beta_workers", "beta_workers_note", true);
         self.picker_card(ui, "mesh_batch", "mesh_batch", "mesh_batch_note", true);
         head(ui, self.t("grp_extra"), false);

@@ -350,6 +350,12 @@ fn the_bind_head_filter_keeps_what_the_set_keeps_and_resets_with_the_list() {
     let list = crate::host::host().unwrap().new_list().unwrap();
     let heaps = [crate::descriptor::test_view_heap(), crate::descriptor::test_view_heap()];
     let objects = [heaps[0].host().unwrap().strides_buffer().unwrap(), heaps[1].host().unwrap().strides_buffer().unwrap()];
+    list.keep_pair(objects[0], objects[0]);
+    list.keep_pair(objects[0], objects[1]);
+    list.keep_pair(objects[1], objects[0]);
+    for object in objects {
+        assert!(list.kept_for_test(object));
+    }
     for _ in 0..3 {
         // The same object again is skipped by the filter; both are kept.
         for object in objects {
@@ -370,6 +376,13 @@ fn the_bind_head_filter_keeps_what_the_set_keeps_and_resets_with_the_list() {
     }
     assert!(list.pipelines_for_test().is_empty());
     // After the reset the filter is empty: the objects are kept and the names noted again.
+    list.keep_pair(objects[1], objects[0]);
+    for object in objects {
+        assert!(list.kept_for_test(object));
+    }
+    crate::bindhead::set_fast_for_test(false);
+    list.keep_pair(objects[0], objects[1]);
+    crate::bindhead::set_fast_for_test(true);
     for object in objects {
         list.keep(object);
         assert!(list.kept_for_test(object));
@@ -3645,18 +3658,22 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_mode(list, p, compute, reuse::Pipeline::Immediate)
+    }
+
+    fn bind_mode(&mut self, list: &HostList, p: &HostPipeline, compute: bool, mode: reuse::Pipeline) -> bool {
         let _census = crate::census::binding(self.pipeline);
         match crate::list::timing().then(std::time::Instant::now) {
             Some(started) => {
-                let bound = self.bind_timed(list, p, compute);
+                let bound = self.bind_timed(list, p, compute, mode);
                 crate::list::recorded(crate::list::SITE_BIND, started);
                 bound
             }
-            None => self.bind_timed(list, p, compute),
+            None => self.bind_timed(list, p, compute, mode),
         }
     }
 
-    fn bind_timed(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+    fn bind_timed(&mut self, list: &HostList, p: &HostPipeline, compute: bool, mode: reuse::Pipeline) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         let timing = crate::list::timing();
         let at = || timing.then(std::time::Instant::now);
@@ -3721,15 +3738,14 @@ impl State {
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        if mode.install(&mut self.host_pipeline, p.pso.as_raw() as usize, || {
             // SAFETY: an open list and a live pipeline.
             unsafe { crate::drawcalls::timed(crate::drawcalls::Call::SetPipeline, || l.SetPipelineState(&p.pso)) };
+        }) {
             head_same = false;
-            self.host_pipeline = p.pso.as_raw() as usize;
             list.used_pipeline_by(p.pso.as_raw() as usize, &p.name);
             // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            list.keep_pair(&p.pso, &p.root);
         }
         took(crate::list::SITE_BIND_HEAD, head_at);
         crate::drawcalls::piece(crate::drawcalls::Piece::Head, head_same, head_timer);
@@ -5720,7 +5736,7 @@ impl State {
             return true;
         }
         let mut laps = crate::census::Laps::start();
-        if !self.bind_mesh_records(list, p, r, &mut laps) {
+        if !self.bind_mesh_records(list, p, r, &mut laps, reuse::Pipeline::Immediate) {
             return false;
         }
         #[cfg(feature = "diagnostics")]
@@ -5819,14 +5835,15 @@ impl State {
         p: &HostPipeline,
         r: &MeshRecords,
         laps: &mut crate::census::Laps,
+        mode: reuse::Pipeline,
     ) -> bool {
         std::mem::swap(&mut self.graphics, &mut self.compute);
         self.table_slots.swap(0, 1);
-        let bound = self.bind(list, &r.cs, true);
+        let bound = self.bind_mode(list, &r.cs, true, mode);
         std::mem::swap(&mut self.graphics, &mut self.compute);
         self.table_slots.swap(0, 1);
         laps.lap(crate::census::STEP_R_BIND_CS);
-        if !bound || !self.bind(list, p, false) || !self.input_buffers(list, p.slots, false) {
+        if !bound || !self.bind_mode(list, p, false, mode) || !self.input_buffers(list, p.slots, false) {
             return false;
         }
         self.targets_used(list);
@@ -5947,7 +5964,8 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let mut laps = crate::census::Laps::start();
-        if !self.bind_mesh_records(list, p, r, &mut laps) {
+        // Only deferred records have both PSOs installed again by flush_mesh.
+        if !self.bind_mesh_records(list, p, r, &mut laps, reuse::capture_pipeline()) {
             return false;
         }
         crate::meshsteps::lap(crate::meshsteps::Step::D_BIND);
@@ -5984,10 +6002,8 @@ impl State {
             crate::meshsteps::skip();
         }
         crate::meshsteps::phase(1);
-        list.keep(&r.cs.pso);
-        list.keep(&r.cs.root);
-        list.keep(&p.pso);
-        list.keep(&p.root);
+        list.keep_pair(&r.cs.pso, &r.cs.root);
+        list.keep_pair(&p.pso, &p.root);
         list.keep(src.0);
         if let Some((b, _)) = count {
             list.keep(b);
@@ -5996,7 +6012,7 @@ impl State {
         crate::meshsteps::lap(crate::meshsteps::Step::D_KEEP);
         self.deferred.push(item);
         self.deferred_heaps = self.heaps;
-        // What the binds sent stands on the host list; the title's topology is set again.
+        // Restore the title's topology even when the PSO is deferred.
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -6257,7 +6273,7 @@ impl State {
         // (The clamp bound its own compute pipeline and root.)
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
-        if !self.bind_mesh_records(list, p, r, &mut laps) {
+        if !self.bind_mesh_records(list, p, r, &mut laps, reuse::Pipeline::Immediate) {
             return false;
         }
         #[cfg(feature = "diagnostics")]

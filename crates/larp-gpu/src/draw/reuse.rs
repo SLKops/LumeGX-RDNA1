@@ -19,6 +19,41 @@ pub(super) fn skip_binds() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_MESH_SKIP_BINDS").as_deref() == Ok("1"))
 }
 
+/// Capture prepares descriptors and roots for replay. Nothing may draw or
+/// dispatch with this pipeline until flush_mesh installs the recorded PSO.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Pipeline {
+    #[default]
+    Immediate,
+    Replay,
+}
+
+impl Pipeline {
+    #[inline]
+    pub(super) fn install(self, current: &mut usize, next: usize, emit: impl FnOnce()) -> bool {
+        if self == Self::Replay {
+            // Never let a later immediate bind trust a PSO we didn't emit.
+            // This also covers failures during resource preparation.
+            *current = 0;
+        } else if *current == next {
+            return false;
+        } else {
+            emit();
+            *current = next;
+        }
+        true
+    }
+}
+
+
+pub(super) fn capture_pipeline() -> Pipeline {
+    static MODE: OnceLock<Pipeline> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_MESH_DEFER_PIPELINE").as_deref() {
+        Ok("1") => Pipeline::Replay,
+        _ => Pipeline::Immediate,
+    })
+}
+
 fn bounded(args: &Vec<Had>) -> bool {
     args.capacity() <= 16 && args.iter().all(|h| h.words.capacity() <= 64)
 }
@@ -68,6 +103,25 @@ pub(super) fn recycle(items: &mut [DeferredMesh]) {
 mod tests {
     use super::*;
     use crate::draw::Arg;
+    #[test]
+    fn deferred_pipeline_never_leaves_a_false_cache_hit_even_if_bind_fails() {
+        let mut current = 0;
+        let mut emitted = Vec::new();
+        for failed_after in [1, 2] {
+            for id in [11, 11, 23] {
+                Pipeline::Immediate.install(&mut current, id, || emitted.push(id));
+            }
+            for &id in [42, 23].iter().take(failed_after) {
+                // The caller still has to retain the PSO and record its name.
+                assert!(Pipeline::Replay.install(&mut current, id, || panic!("early PSO")));
+                assert_eq!(current, 0);
+            }
+            assert!(Pipeline::Immediate.install(&mut current, 23, || emitted.push(23)));
+            assert!(!Pipeline::Immediate.install(&mut current, 23, || panic!("duplicate PSO")));
+        }
+        assert_eq!(emitted, [11, 23, 23, 11, 23, 23]);
+    }
+
     #[test]
     fn never_reuse_indirect_or_missing_parameters() {
         use crate::draw::unchanged_arg;

@@ -37,6 +37,16 @@ pub fn dlss_runs(layer: Option<&Layer>) -> bool {
     has_dlss(layer) || helixsr_dll(layer).is_some()
 }
 
+/// Start a fresh install on the reference profile. An existing file, even
+/// a partial one, is a user's choice. F10 changes still sync at startup.
+pub fn load_settings(path: &Path, layer: Option<&Layer>) -> Settings {
+    let mut s = Settings::load(path);
+    if !path.is_file() {
+        s.apply_16gb(dlss_runs(layer));
+    }
+    s
+}
+
 pub fn has_xess(layer: Option<&Layer>) -> bool {
     layer.is_some_and(|l| l.bin.join("xess").join("libxess_fg.dll").is_file() && l.bin.join("xess").join("libxell.dll").is_file())
 }
@@ -490,6 +500,9 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         set(&mut e, "LARP_MESH_REUSE_ARGS", "1".into());
         set(&mut e, "LARP_MESH_SKIP_BINDS", "1".into());
     }
+    if s.on("mesh_defer") {
+        set(&mut e, "LARP_MESH_DEFER_PIPELINE", "1".into());
+    }
     if s.on("interior_light") {
         set(&mut e, "LARP_AMBIENT_DAYLIGHT", "1".into());
         set(&mut e, "LARP_AMBIENT_ROOMS", "1".into());
@@ -771,7 +784,7 @@ mod tests {
         s.set("upscaler", "dlss quality");
         s.set("resolution", "1920x1080");
         assert!(!menu_choices(&s, Some(&layer)).0.iter().any(|(k, _)| *k == "lod_scale"));
-        s.apply_16gb();
+        s.apply_16gb(true);
         assert_eq!(s.get("upscaler"), "dlss balanced");
         assert_eq!(s.get("resolution"), "1920x1080");
         let file = menu_choices(&s, Some(&layer)).0;
@@ -783,10 +796,59 @@ mod tests {
             assert!(env.contains(&(key.into(), "1".into())));
         }
         assert!(env.contains(&("LARP_SUBRENDER_WORKERS".into(), "5".into())));
-        assert!(!env.iter().any(|(k, _)| k.contains("ALTERNATE") || k.contains("DEFER_PIPELINE")));
+        assert!(!env.iter().any(|(k, v)| k.contains("ALTERNATE") || v == "alternate"));
+        assert!(env.contains(&("LARP_MESH_DEFER_PIPELINE".into(), "1".into())));
+        s.set("mesh_defer", "off");
+        assert!(!environment(&s, &layer, true, "").iter().any(|(k, _)| k == "LARP_MESH_DEFER_PIPELINE"));
         s.set("cpu_reuse", "off");
         s.set("interior_light", "off");
         assert!(!environment(&s, &layer, true, "").iter().any(|(k, _)| k.starts_with("LARP_AMBIENT") || k == "LARP_MESH_REUSE_ARGS" || k == "LARP_MESH_SKIP_BINDS"));
+    }
+
+    #[test]
+    fn new_install_and_one_click_use_the_same_reference_settings() {
+        let d = scratch("beta2");
+        let layer = layer_in(&d, true, false);
+        let ini = d.join("launcher.ini");
+        let fresh = load_settings(&ini, Some(&layer));
+        assert_eq!(fresh.get("upscaler"), "fsr balanced");
+        let hx = layer.bin.join("helixsr");
+        std::fs::create_dir_all(&hx).unwrap();
+        std::fs::write(hx.join("helixsr.dll"), b"x").unwrap();
+        let reference = load_settings(&ini, Some(&layer));
+        assert_eq!(reference.get("upscaler"), "dlss balanced");
+        std::fs::write(&ini, "stream_budget = 3000\nframe_generation = fsr 2x\nmesh_defer = off\n").unwrap();
+        let mut existing = load_settings(&ini, Some(&layer));
+        assert_eq!(existing.get("stream_budget"), "3000");
+        assert_eq!(existing.get("frame_generation"), "fsr 2x");
+        assert!(!existing.on("mesh_defer"));
+        existing.apply_16gb(dlss_runs(Some(&layer)));
+        assert_eq!(existing, reference);
+        let file = menu_choices(&reference, Some(&layer)).0;
+        for (key, value) in [("upscaler", "dlss"), ("upscaler_mode", "balanced"), ("frame_generation", "off"),
+            ("texture_detail", "1 level down"), ("frame_rate", "30"), ("lod_scale", "0.5"),
+            ("upscaler_sharpening", "0.6"), ("borderless", "on")] {
+            assert!(file.contains(&(key, value.into())), "{key}");
+        }
+        let env = environment(&reference, &layer, true, "");
+        assert!(env.contains(&("LARP_PIPELINE_HOLD".into(), "all".into())));
+        assert!(env.contains(&("LARP_SUBRENDER_WORKERS".into(), "5".into())));
+        assert!(arguments(&reference).ends_with(&["--stream-budget".into(), "2500".into()]));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn upgrade_from_107_enables_indoor_light_but_respects_an_explicit_opt_out() {
+        let d = scratch("lighting-upgrade");
+        let layer = layer_in(&d, true, false);
+        for (ini, enabled) in [("exposure = 0\nstream_budget = 3000\n", true), ("interior_light = off\n", false)] {
+            let s = Settings::parse(ini);
+            let env = environment(&s, &layer, true, "");
+            for key in ["LARP_AMBIENT_ROOMS", "LARP_AMBIENT_DAYLIGHT"] {
+                assert_eq!(env.contains(&(key.into(), "1".into())), enabled);
+            }
+        }
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

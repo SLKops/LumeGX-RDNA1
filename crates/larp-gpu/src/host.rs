@@ -11883,7 +11883,43 @@ impl HostList {
             crate::meshsteps::keep(true, true);
             return;
         }
+        self.keep_locked(&mut self.deferred(), object, fast);
+    }
+
+    /// Both objects must live through execution. On both paths
+    /// resolve both misses with a single lock, keeping the original sets
+    /// authoritative even across filter collisions and mid-list switches.
+    #[inline]
+    pub(crate) fn keep_pair(&self, pipeline: &impl Interface, root: &impl Interface) {
+        if !crate::bindhead::fast() {
+            let mut deferred = self.deferred();
+            self.keep_locked(&mut deferred, pipeline, false);
+            self.keep_locked(&mut deferred, root, false);
+            return;
+        }
+        let p = self.kept_seen.contains(pipeline.as_raw() as usize);
+        let r = self.kept_seen.contains(root.as_raw() as usize);
+        if p {
+            crate::meshsteps::keep(true, true);
+        }
+        if r {
+            crate::meshsteps::keep(true, true);
+        }
+        if p && r {
+            return;
+        }
         let mut deferred = self.deferred();
+        if !p {
+            self.keep_locked(&mut deferred, pipeline, true);
+        }
+        if !r {
+            self.keep_locked(&mut deferred, root, true);
+        }
+    }
+
+    #[inline]
+    fn keep_locked(&self, deferred: &mut Deferred, object: &impl Interface, fast: bool) {
+        let id = object.as_raw() as usize;
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them.
         let inserted = deferred.kept_ids.insert(id);

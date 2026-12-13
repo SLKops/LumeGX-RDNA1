@@ -5,6 +5,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.0.8-beta.2] - 2026-12-13
+
+- Defer pipeline installation for batched mesh records until replay. Add an independent Advanced toggle and invalidate the cached pipeline even when binding fails.
+- Retain a pipeline and its root signature under one lock. Keep the existing memory pressure, mirror, ambient lighting and argument reuse fixes.
+- Use the 16 GB reference profile on fresh installs. Keep existing settings on upgrade and offer the same profile in Quality. Prefer Balanced for RX 5000 at 1080p with HelixSR.
+- See [installation, profile and limitations](docs/beta-1.0.8.md) in Portuguese and English.
+
 ## [1.0.8-beta.1] - 2026-12-13
 
 - Reuse bounded per-thread mesh argument storage and skip unchanged bindings within a pass.

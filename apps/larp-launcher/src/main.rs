@@ -60,7 +60,7 @@ fn dry_run(root: &paths::Root) -> i32 {
     use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
     // SAFETY: the parent's console, if it has one.
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
-    let mut s = settings::Settings::load(&root.ini());
+    let mut s = play::load_settings(&root.ini(), root.layer.as_ref());
     // What the F10 menu changed, as the window takes it at its start.
     play::sync_from_game(&mut s, root.layer.as_ref());
     let Some(layer) = &root.layer else {

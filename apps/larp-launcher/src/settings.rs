@@ -39,6 +39,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("pipeline_wait", "off"),
     ("mesh_batch", "32"),
     ("cpu_reuse", "on"),
+    ("mesh_defer", "on"),
     ("interior_light", "on"),
     ("cpu_workers", "auto"),
     ("world_lod", "keep"),
@@ -79,12 +80,15 @@ impl Settings {
     }
 
     /// One click changes only these choices. Each remains editable.
-    pub fn apply_16gb(&mut self) {
-        let mode = if self.get("upscaler").starts_with("dlss ") { "dlss balanced" } else { "fsr balanced" };
+    pub fn apply_16gb(&mut self, dlss: bool) {
+        let mode = if dlss { "dlss balanced" } else { "fsr balanced" };
         for (key, value) in [
             ("console", "series-s"), ("stream_budget", "2500"), ("upscaler", mode),
             ("world_lod", "0.5"), ("frame_generation", "off"), ("mesh_batch", "32"),
             ("cpu_workers", "5"), ("cpu_reuse", "on"), ("interior_light", "on"),
+            ("mesh_defer", "on"), ("pipelines_all", "on"), ("pipeline_wait", "off"),
+            ("texture_detail", "1 level down"), ("sharpening", "0.6"), ("frame_rate", "30"),
+            ("window_mode", "borderless"), ("dlss_model", "e"), ("fsr_version", "3.1"),
         ] {
             self.set(key, value);
         }
