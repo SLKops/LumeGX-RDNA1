@@ -177,9 +177,9 @@ fn image(views: &Views, slot: u8, entry: u32) -> Option<Arc<crate::resource::Hos
     ok.then_some(texture)
 }
 
-/// What ActivateProbes' dispatch bound this frame: the scene's depth and the camera.
+/// What ActivateProbes' dispatch bound: the scene's depth and the camera. The filter after it in
+/// the same stream takes it once; a present can land between the two, so they are not matched by frame.
 struct Seen {
-    frame: u64,
     depth: This,
     depth_copy: Arc<crate::resource::HostTexture>,
     camera: Words,
@@ -200,7 +200,7 @@ pub(crate) fn noted(views: &Views) {
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     *seen = match (depth, camera, records) {
         (Some((depth, depth_copy)), Some(camera), Some(records)) => {
-            Some(Seen { frame: crate::queue::presented(), depth, depth_copy, camera, records })
+            Some(Seen { depth, depth_copy, camera, records })
         }
         _ => None,
     };
@@ -242,10 +242,9 @@ fn plan(hash: &str, views: &Views) -> Result<Plan, String> {
     Ok(Plan { fills: vec![(a, value_a), (b, 0), (c, value_c)], clear, probes, trace })
 }
 
-/// The trace for the filter's dispatch, if this frame's ActivateProbes was seen and every input is bound.
+/// The trace for the filter's dispatch, if the ActivateProbes before it was seen and every input is bound.
 fn traced(views: &Views, probes: u64, flags: &Words, means: &Words) -> Option<Trace> {
-    let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let seen = seen.as_ref().filter(|s| s.frame == crate::queue::presented())?;
+    let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner()).take()?;
     // The records the later programs read (Responsiveness, the radiance mips, both gathers: the activation's
     // unordered view, as recorded in run 126); the filter's own t1+4 is the pair's other buffer on some frames.
     let records = seen.records.clone();
@@ -289,6 +288,9 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: 
     }
     if hash == FILTER && trace() {
         let n = if plan.trace.is_some() { TRACED.fetch_add(1, Relaxed) } else { UNTRACED.fetch_add(1, Relaxed) };
+        if plan.trace.is_none() && (n + 1).is_power_of_two() {
+            tracing::info!(missed = n + 1, traced = TRACED.load(Relaxed), "screen probes: a filter without a trace (its probes left at zero)");
+        }
         if n == 0 {
             tracing::info!(
                 traced = plan.trace.is_some(),
