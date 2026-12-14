@@ -1935,6 +1935,16 @@ fn probe_rays_left_out(shaders: &[Arc<Shader>]) -> bool {
         })
 }
 
+/// The screen probes' ray programs when our pass writes what the probes' filters wrote
+/// (`crate::screenprobes`; `LARP_SCREEN_PROBES=title` keeps them).
+fn screen_probe_rays_left_out(shaders: &[Arc<Shader>]) -> bool {
+    crate::screenprobes::fast()
+        && shaders.iter().any(|s| {
+            s.stage == "compute"
+                && entry_name(&s.container).is_some_and(|n| crate::screenprobes::LEFT_OUT.iter().any(|p| n.starts_with(p)))
+        })
+}
+
 fn decal_cut_left_out(shaders: &[Arc<Shader>]) -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
     if *KEEP.get_or_init(|| std::env::var_os("LARP_DECAL_CUT").is_some_and(|v| v == "1")) {
@@ -2247,6 +2257,9 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     }
     if probe_rays_left_out(shaders) {
         return Some("screen probe rays on a card without ray tracing: they all miss (LARP_SCREEN_PROBE_RAYS=1 keeps them)");
+    }
+    if screen_probe_rays_left_out(shaders) {
+        return Some("screen probe rays on a card without ray tracing: our pass writes their filters' outputs (LARP_SCREEN_PROBES=title keeps them)");
     }
     if fog_local_lights_left_out(shaders) {
         return Some("the fog's local lights: 4.3 ms a frame for lamp glow in the fog (LARP_FOG_LOCAL_LIGHTS=1 keeps it)");

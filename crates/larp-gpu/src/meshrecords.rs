@@ -171,7 +171,7 @@ pub(crate) fn placed(waited: bool) {
 /// (`larp_shader::emit::mesh_records_vs_indexed`), where the plain draw shades three corners of
 /// every primitive the program may declare (on an RX 5700 XT the records' draws were the
 /// largest part of the card's time, and fewer pixels left them as they were). Off: the plain
-/// draw (the compute pass still writes the list).
+/// draw, and the compute pass writes no list (`larp_shader` reads the same switch).
 pub(crate) fn indexed_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {

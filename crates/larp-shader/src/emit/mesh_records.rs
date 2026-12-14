@@ -20,8 +20,9 @@
 //! of ours ([`mesh_records_vs`]) that reads the records through the same root UAV
 //! `u<`[`SLOT_MESH_RECORDS`]`>` (the buffer stays in one state: a UAV barrier between the two
 //! is all they need): the instance is the group, the vertex number names the
-//! primitive and its corner. A corner of a primitive past the declared count, or one that
-//! names a vertex past it, gets a NaN position, and the rasterizer drops the triangle. Its
+//! primitive and its corner. A corner of a primitive past the declared count, of a culled one,
+//! or of one that names a vertex past the count, gets a NaN position before any of its values
+//! are read, and the rasterizer drops the triangle. Its
 //! outputs are the pixel shader's inputs, register for register, so the two link; per-primitive
 //! values go out as flat (constant) ones. The triangles come in the order a mesh shader emits
 //! them: group by group, primitive by primitive.
@@ -292,6 +293,25 @@ fn outputs(layout: &MeshRecordLayout, ps_inputs: &[SigElement]) -> Result<Vec<(S
     Ok(out)
 }
 
+/// Opt-in for non-indexed triangle-list records only. A plain record vertex
+/// knows its corner. The rasterizer applies the pixel input's interpolation.
+pub fn records_corner_weights(ps: &[u8]) -> bool {
+    static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLE.get_or_init(|| std::env::var("LARP_RECORDS_CORNER_WEIGHTS").as_deref() == Ok("1")) {
+        return false;
+    }
+    let Ok(c) = Container::parse(ps) else { return false };
+    let Some(part) = c.part(FourCC::ISG1) else { return false };
+    let Ok(inputs) = super::signature(part.data) else { return false };
+    inputs.iter().any(|e| e.name == super::bary::BARY_NAME)
+        && inputs.iter().all(|e| {
+            !matches!(e.kind, 4 | 5 | 10)
+                && !e.name.starts_with(super::bary::VERTEX_PREFIX)
+                && (e.name != super::bary::BARY_NAME
+                    || (e.kind == 0 && e.comp == 9 && e.cols == 3 && e.col == 0 && e.row.is_some()))
+        })
+}
+
 /// The vertex shader (`vs_6_6`) that draws the records of a mesh program with this layout,
 /// linked to the translated pixel shader `ps` (its DXIL container), or to none.
 pub fn mesh_records_vs(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> Result<HostShader, ShaderError> {
@@ -306,6 +326,7 @@ pub fn mesh_records_vs(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> Result<H
         None => Vec::new(),
     };
     let outputs = outputs(layout, &ps_inputs)?;
+    let weights = ps.is_some_and(records_corner_weights);
     let mut s = Shader::new(false);
     let input = |name: &str, kind: u8, row: u32| SigElement {
         name: name.into(),
@@ -374,7 +395,9 @@ pub fn mesh_records_vs(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> Result<H
     let packed = word(&mut s, check, loaded, 0);
     let mask = s.m.i32((1 << MeshRecordLayout::index_bits()) - 1);
     let mut corners = [packed; 3];
-    let mut ok = s.m.bool(true);
+    // A culled primitive (all three 0) has no area: dropped here, before its values are read.
+    let none = s.m.i32(0);
+    let mut ok = s.m.cmp(check, pred::NE, packed, none);
     for (k, c) in corners.iter_mut().enumerate() {
         let shifted = if k == 0 {
             packed
@@ -414,6 +437,16 @@ pub fn mesh_records_vs(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> Result<H
         s.op(b, name, Attr::NoUnwind, void, 5, &args);
     };
     for (id, (e, src)) in outputs.iter().enumerate() {
+        if weights && e.name == super::bary::BARY_NAME {
+            let fone = s.m.f32(1.0f32.to_bits());
+            for col in 0..3u8 {
+                let k = s.m.i32(u32::from(col));
+                let hit = s.m.cmp(live, pred::EQ, corner, k);
+                let weight = s.m.select(live, hit, fone, fzero);
+                store(&mut s, live, id, col, e.comp, weight);
+            }
+            continue;
+        }
         let (from, first, cols) = match *src {
             Source::Vertex(first, cols) => (Some(vertex_base), first, cols),
             Source::Prim(first, cols) => (Some(prim_base), first, cols),

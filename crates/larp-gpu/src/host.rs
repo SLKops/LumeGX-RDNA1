@@ -1972,6 +1972,23 @@ fn create() -> windows::core::Result<Host> {
         let ids = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| (d.VendorId, d.DeviceId));
         let is_amd = ids.is_some_and(|(vendor, _)| vendor == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
+        // Native 16-bit shader operations (`D3D12_OPTIONS4`, its third field).
+        let native_half = {
+            let mut options = [0i32; 3];
+            device
+                .CheckFeatureSupport(D3D12_FEATURE(23), options.as_mut_ptr().cast(), size_of_val(&options) as u32)
+                .is_ok()
+                && options[2] != 0
+        };
+        larp_shader::emit::set_host_native_half(native_half);
+        tracing::info!(native_half, "host: native 16-bit shader operations");
+        let (half_math, nearest, toward_zero) = crate::half_check::run(&device, &queue);
+        if native_half && !half_math {
+            // the card's half math flushes or rounds otherwise than the console: f32 math then
+            larp_shader::emit::set_host_native_half(false);
+        }
+        larp_shader::emit::set_host_half_convert(nearest, toward_zero);
+        tracing::info!(half_math, ?nearest, ?toward_zero, "host: the card's half math and conversions against the console's bits");
         // The RX 6000 workarounds (AMD RDNA 2 under Windows): by the card's generation, its PCI
         // device id (`crate::amdgen`), where the table knows it; else by what the driver lacks:
         // byte offset views (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, see

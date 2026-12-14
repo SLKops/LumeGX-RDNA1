@@ -107,6 +107,7 @@ pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
 mod counted;
+pub mod half_check;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 pub mod key;
@@ -132,6 +133,7 @@ pub use lower::{
     set_host_rdna1, set_host_rdna2,
 };
 pub use bary::{barycentrics_gs, needs_barycentrics_gs};
+pub use mesh_records::records_corner_weights;
 pub use mesh_records::{
     MeshRecordLayout, SLOT_MESH_INDICES, SLOT_MESH_PLACE, SLOT_MESH_RECORDS, mesh_record_layout, mesh_record_layout_of, mesh_records_vs,
     mesh_records_vs_indexed,
@@ -196,6 +198,44 @@ pub fn amd_native_float() -> bool {
 /// Whether the native float forms are in use on this host.
 pub fn host_native_float() -> bool {
     lower::native_float()
+}
+
+static HOST_NATIVE_HALF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The host card runs 16-bit float operations natively
+/// (`D3D12_OPTIONS4.Native16BitShaderOpsSupported`): set by the host at device creation.
+pub fn set_host_native_half(on: bool) {
+    HOST_NATIVE_HALF.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the console's 16-bit float operations are translated as native halves: where the
+/// host has them, unless `LARP_NATIVE_HALF=0`. The shader cache keys on it.
+pub fn host_native_half() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_NATIVE_HALF").is_ok_and(|v| v.trim() == "0"))
+        && HOST_NATIVE_HALF.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static HOST_HALF_CONVERT: std::sync::Mutex<[half_check::CardHalf; 2]> =
+    std::sync::Mutex::new([half_check::CardHalf::Off; 2]);
+
+/// How translated programs narrow f32 results to halves by the card's own conversions, to
+/// nearest even (`fptrunc`) and toward zero (`f32tof16`): set by the host after it checks them
+/// against the console's bits at startup ([`half_check`]).
+pub fn set_host_half_convert(nearest: half_check::CardHalf, toward_zero: half_check::CardHalf) {
+    *HOST_HALF_CONVERT.lock().unwrap() = [nearest, toward_zero];
+}
+
+/// How f32 results are narrowed to halves rounded toward zero (`rtz`) or to nearest even:
+/// by the card's conversion where the startup check passed and the card has native halves,
+/// unless `LARP_HALF_CONVERT=0`. The shader cache keys on both.
+pub fn host_half_convert(rtz: bool) -> half_check::CardHalf {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| !std::env::var("LARP_HALF_CONVERT").is_ok_and(|v| v.trim() == "0"));
+    if !on || !host_native_half() {
+        return half_check::CardHalf::Off;
+    }
+    HOST_HALF_CONVERT.lock().unwrap()[usize::from(rtz)]
 }
 
 /// Sign test in place of the wrap test on raw read offsets. On unless `LARP_SHIFT_SIGN_TEST=0`.
@@ -1135,17 +1175,19 @@ fn widen(
     }
 }
 
-/// `LARP_MESH_EDGE_FLAGS=1` ([`corner_index_mask`]), read once.
+/// Whether a corner's edge flag is kept out of its index ([`corner_index_mask`]): on unless
+/// `LARP_MESH_EDGE_FLAGS=0`. Read once.
 pub(crate) fn mesh_edge_flags() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_MESH_EDGE_FLAGS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| !std::env::var_os("LARP_MESH_EDGE_FLAGS").is_some_and(|v| v == "0"))
 }
 
 /// The bits of a corner's vertex index in a mesh primitive export. The hardware's export
 /// gives each corner ten bits: a 9-bit index and above it the corner's edge flag (bits 9,
-/// 19 and 29), which is no part of the index. `LARP_MESH_EDGE_FLAGS=1` reads it so;
-/// without it all ten bits are taken as the index, and a primitive with an edge flag set
-/// names a vertex past the declared count and is culled.
+/// 19 and 29), which is no part of the index. A mesh program declares at most 256 vertices,
+/// so nine bits hold every index. With `LARP_MESH_EDGE_FLAGS=0` all ten bits are taken as
+/// the index as before, and a primitive with an edge flag set names a vertex past the
+/// declared count and is culled: a hole.
 fn corner_index_mask() -> u32 {
     if mesh_edge_flags() {
         0x1FF

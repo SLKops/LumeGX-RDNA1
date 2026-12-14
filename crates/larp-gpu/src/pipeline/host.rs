@@ -560,6 +560,10 @@ pub(crate) struct HostPipeline {
     /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
     /// no pixel stage, which it was given (`super::quad_mask_stage`).
     pub(crate) quad_stage: bool,
+    /// Writes bit 3 of the stencil alone, on every pixel it covers, with no depth test and no
+    /// colour: as a full-screen triangle, the title's mark of a camera inside a room
+    /// (`crate::ambient::room_marked`).
+    pub(crate) room_mark: bool,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
@@ -1046,6 +1050,7 @@ impl HostPipeline {
                 samples: 1,
                 sample_mask: u32::MAX,
                 quad_stage: false,
+                room_mark: false,
                 card_name: std::sync::OnceLock::new(),
                 records: None,
             });
@@ -1109,6 +1114,7 @@ impl HostPipeline {
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
+                room_mark: false,
                 card_name: std::sync::OnceLock::new(),
                 records: None,
             });
@@ -1125,6 +1131,10 @@ impl HostPipeline {
         // geometry stage of ours writes from the vertex shader's outputs. Without it the
         // pipeline links no stage that writes them, and the host refuses it.
         let bary_gs = match ps_code {
+            Some(ps) if stages[0].0.hash.ends_with("-records")
+                && g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+                && records_barycentrics()
+                && larp_shader::emit::records_corner_weights(&ps.host.dxil) => None,
             Some(ps) if !larp_shader::emit::host_barycentrics() && larp_shader::emit::needs_barycentrics_gs(&ps.host.dxil) => {
                 let vs = &stages[0].0.translated()?.host.dxil;
                 let triangles = g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE || g.topology.0 == QUADS;
@@ -1268,6 +1278,13 @@ impl HostPipeline {
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
+            room_mark: g.depth.StencilEnable.as_bool()
+                && !g.depth.DepthEnable.as_bool()
+                && g.depth.StencilWriteMask == 8
+                && g.depth.StencilReadMask == 0
+                && g.depth.FrontFace.StencilFunc == D3D12_COMPARISON_FUNC_ALWAYS
+                && g.depth.FrontFace.StencilPassOp == D3D12_STENCIL_OP_REPLACE
+                && g.blend.RenderTarget[0].RenderTargetWriteMask == 0,
             card_name: std::sync::OnceLock::new(),
             records: None,
             state: {

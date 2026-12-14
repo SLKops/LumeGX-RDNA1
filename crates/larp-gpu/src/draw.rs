@@ -488,16 +488,82 @@ fn records_param(p: &HostPipeline) -> Option<u32> {
         .map(|&(_, param)| param)
 }
 
+/// Whether a batch's replay leaves out what the item before it set the same
+/// (`LARP_MESH_SKIP_BINDS`, on unless `0`): root arguments and the pipeline. In a street some
+/// three in four of an item's arguments were the ones of the item before.
+fn skip_binds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_MESH_SKIP_BINDS").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Whether a mesh execution gathered for a batch leaves its pipelines to the batch's replay
+/// (`LARP_MESH_DEFER_PIPELINE`, on unless `0`): the gathering bind set both, and the replay
+/// set both again.
+fn defer_pipeline() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_MESH_DEFER_PIPELINE").is_ok_and(|v| v.trim() == "0"))
+}
+
+thread_local! {
+    /// The bind under way is of an execution gathered for a batch ([`defer_pipeline`]).
+    static GATHERING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What the item before left on the list for a replay of the same bind point under the same
+/// root signature: its arguments, its records' parameter (not known again after an execution
+/// whose signature sets it) and its group base (parameter, dword: written 0 after its constants).
+type Before<'a> = (&'a [Had], Option<u32>, Option<(u32, u32)>);
+
+/// [`Before`] of `p`, the item replayed before on this bind point.
+fn before(p: &DeferredMesh, compute: bool) -> Before<'_> {
+    if compute { (&p.compute_args, Some(p.records_cs), p.base) } else { (&p.graphics_args, p.records_vs, None) }
+}
+
+/// Whether argument `a` of parameter `param` is what the item before left there.
+fn unchanged_arg(a: &Had, param: u32, (old, records, base): Before<'_>) -> bool {
+    if Some(param) == records || a.kind == 0 {
+        return false;
+    }
+    let Some(b) = old.get(param as usize) else { return false };
+    same_arg(a, b, base.filter(|&(p, _)| p == param).map(|(_, d)| d))
+}
+
+#[test]
+fn a_replay_leaves_out_only_what_the_item_before_left() {
+    let view = |value| Had { kind: Arg::Srv as u8, value, words: Vec::new() };
+    let constants = |words: &[u32]| Had { kind: Arg::Constants as u8, value: 0, words: words.to_vec() };
+    let old = [view(50), constants(&[11, 12, 13]), Had::default()];
+    // The same view stands; another, an unknown one, one past the old arguments do not.
+    assert!(unchanged_arg(&view(50), 0, (&old, Some(3), None)));
+    assert!(!unchanged_arg(&view(51), 0, (&old, Some(3), None)));
+    assert!(!unchanged_arg(&Had::default(), 2, (&old, Some(3), None)));
+    assert!(!unchanged_arg(&view(50), 2, (&old, Some(3), None)));
+    assert!(!unchanged_arg(&view(50), 7, (&old, Some(3), None)));
+    // The records' parameter is never taken as standing.
+    assert!(!unchanged_arg(&view(50), 0, (&old, Some(0), None)));
+    // Constants stand whole, or as the group base left them: its dword 0.
+    assert!(unchanged_arg(&constants(&[11, 12, 13]), 1, (&old, None, None)));
+    assert!(!unchanged_arg(&constants(&[11, 12, 13]), 1, (&old, None, Some((1, 1)))));
+    assert!(unchanged_arg(&constants(&[11, 0, 13]), 1, (&old, None, Some((1, 1)))));
+    assert!(!unchanged_arg(&constants(&[11, 0, 14]), 1, (&old, None, Some((1, 1)))));
+    assert!(unchanged_arg(&constants(&[11, 12, 13]), 1, (&old, None, Some((2, 1)))));
+    assert!(!unchanged_arg(&constants(&[11, 12]), 1, (&old, None, None)));
+}
+
 /// Sets the root arguments `args` (by parameter) on the bind point
-/// (`compute`) of `l`, but `skip`'s.
+/// (`compute`) of `l`, but `skip`'s, and but those `prior` left the same.
 ///
 /// # Safety
-/// An open list with the root signature the arguments were sent under set.
-unsafe fn replay_args(l: &ID3D12GraphicsCommandList, compute: bool, args: &[Had], skip: Option<u32>) {
+/// An open list with the root signature the arguments were sent under set; `prior`, the item
+/// replayed just before on this bind point under that same root signature.
+unsafe fn replay_args(l: &ID3D12GraphicsCommandList, compute: bool, args: &[Had], skip: Option<u32>, prior: Option<Before<'_>>) {
     let steps = crate::meshsteps::on();
     for (param, h) in args.iter().enumerate() {
         let param = param as u32;
         if h.kind == 0 || Some(param) == skip {
+            continue;
+        }
+        if prior.is_some_and(|old| unchanged_arg(h, param, old)) {
             continue;
         }
         // SAFETY: the caller's.
@@ -543,8 +609,8 @@ fn replay_step(compute: bool, kind: u8) -> crate::meshsteps::Step {
     [[G_RA_SRV, G_RA_CBV, G_RA_UAV, G_RA_TABLE, G_RA_CONST], [C_RA_SRV, C_RA_CBV, C_RA_UAV, C_RA_TABLE, C_RA_CONST]][usize::from(compute)][k]
 }
 
-/// `LARP_MESH_STEPS`: whether two root arguments are the same call (`words`: the constants of
-/// `a`, with the dword `zeroed` in them as the group base left it).
+/// Whether root argument `a` is the call `b` was, with the dword `zeroed` of `b`'s constants
+/// as the group base left it.
 fn same_arg(a: &Had, b: &Had, zeroed: Option<u32>) -> bool {
     if a.kind != b.kind {
         return false;
@@ -552,11 +618,13 @@ fn same_arg(a: &Had, b: &Had, zeroed: Option<u32>) -> bool {
     if a.kind != Arg::Constants as u8 {
         return a.value == b.value;
     }
-    let mut w = b.words.clone();
-    if let Some(d) = zeroed.and_then(|d| w.get_mut(d as usize)) {
-        *d = 0;
+    if a.words.len() != b.words.len() {
+        return false;
     }
-    a.words == w
+    match zeroed.map(|d| d as usize).filter(|&d| d < b.words.len()) {
+        Some(d) => a.words[d] == 0 && a.words[..d] == b.words[..d] && a.words[d + 1..] == b.words[d + 1..],
+        None => a.words == b.words,
+    }
 }
 
 /// `LARP_MESH_STEPS`: the counters of what a replayed item sets again that the item before had set.
@@ -2507,7 +2575,7 @@ enum Arg {
 }
 
 /// One root parameter's argument as the host list has it.
-#[derive(Default, Clone)]
+#[derive(Default)]
 struct Had {
     /// 0 while not known, else the [`Arg`].
     kind: u8,
@@ -2516,6 +2584,27 @@ struct Had {
     /// A block of constants.
     words: Vec<u32>,
 }
+
+impl Clone for Had {
+    fn clone(&self) -> Self {
+        Had { kind: self.kind, value: self.value, words: self.words.clone() }
+    }
+
+    /// Into the constants' memory `self` has (a gathered item's arguments, [`ARGS`]).
+    fn clone_from(&mut self, from: &Self) {
+        self.kind = from.kind;
+        self.value = from.value;
+        self.words.clone_from(&from.words);
+    }
+}
+
+thread_local! {
+    /// The argument vectors (compute, graphics) of items a batch has replayed, for the next
+    /// gathered: each item cloned both, and a vector of constants for every block in them.
+    static ARGS: std::cell::RefCell<Vec<(Vec<Had>, Vec<Had>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+/// The most of them kept: two batches' worth.
+const ARGS_KEPT: usize = 256;
 
 /// The root arguments the host list has, by bind point (graphics, compute)
 /// and root parameter, as the binds sent them under the root signature set
@@ -3749,7 +3838,14 @@ impl State {
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        if GATHERING.get() {
+            // Its batch's replay sets it; none stands as set meanwhile.
+            head_same = false;
+            self.host_pipeline = 0;
+            list.used_pipeline_by(p.pso.as_raw() as usize, &p.name);
+            list.keep(&p.pso);
+            list.keep(&p.root);
+        } else if self.host_pipeline != p.pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
             unsafe { crate::drawcalls::timed(crate::drawcalls::Call::SetPipeline, || l.SetPipelineState(&p.pso)) };
             head_same = false;
@@ -4842,6 +4938,21 @@ impl State {
             crate::ambient::dispatched(list, self, &stage.shader.hash);
             return;
         }
+        // What our pass takes from the probes' activation (`crate::screenprobes`).
+        if let Some(stage) = p.stages.first()
+            && crate::screenprobes::watched(&stage.shader.hash)
+        {
+            crate::screenprobes::noted(&self.table_views(p, true));
+        }
+        // Written by our own pass (`crate::screenprobes`).
+        if let Some(stage) = p.stages.first()
+            && crate::screenprobes::replaced(&stage.shader.hash)
+        {
+            let views = self.table_views(p, true);
+            if crate::screenprobes::dispatched(list, self, &stage.shader.hash, &views) {
+                return;
+            }
+        }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
@@ -4906,6 +5017,14 @@ impl State {
     /// here).
     #[cfg(feature = "diagnostics")]
     fn record_views(&self, p: &HostPipeline, compute: bool) -> Vec<crate::passrec::Named> {
+        self.table_views(p, compute)
+            .into_iter()
+            .map(|(stage, slot, entry, view)| crate::passrec::Named { stage, slot, entry, view })
+            .collect()
+    }
+
+    /// [`Self::record_views`]' views as (stage, table slot, entry, view).
+    fn table_views(&self, p: &HostPipeline, compute: bool) -> Vec<(&'static str, u8, u32, View)> {
         let roots = self.roots_ref(compute);
         let mut out = Vec::new();
         for stage in &p.stages {
@@ -4928,7 +5047,7 @@ impl State {
                 entries.dedup();
                 for k in entries.into_iter().filter(|&k| k < LIST_MOST) {
                     if let Some(view) = crate::descriptor::view(table + u64::from(k) * 32) {
-                        out.push(crate::passrec::Named { stage: stage.shader.stage, slot: table_plan.slot, entry: k, view });
+                        out.push((stage.shader.stage, table_plan.slot, k, view));
                     }
                 }
             }
@@ -6026,7 +6145,10 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let mut laps = crate::census::Laps::start();
-        if !self.bind_mesh_records(list, p, r, &mut laps) {
+        GATHERING.set(defer_pipeline());
+        let bound = self.bind_mesh_records(list, p, r, &mut laps);
+        GATHERING.set(false);
+        if !bound {
             return false;
         }
         crate::meshsteps::lap(crate::meshsteps::Step::D_BIND);
@@ -6035,9 +6157,10 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| self.program_text("indirect mesh"));
         crate::meshsteps::lap(crate::meshsteps::Step::D_NOTE);
-        let compute_args = self.sent.had[1].clone();
+        let (mut compute_args, mut graphics_args) = ARGS.with_borrow_mut(Vec::pop).unwrap_or_default();
+        compute_args.clone_from(&self.sent.had[1]);
         crate::meshsteps::lap(crate::meshsteps::Step::D_HAD_C);
-        let graphics_args = self.sent.had[0].clone();
+        graphics_args.clone_from(&self.sent.had[0]);
         crate::meshsteps::lap(crate::meshsteps::Step::D_HAD_G);
         let item = DeferredMesh {
             cs: (r.cs.pso.clone(), r.cs.root.clone()),
@@ -6125,7 +6248,7 @@ impl State {
         crate::meshsteps::flush_begin(why, self.deferred.len());
         let _ctx = crate::meshsteps::enter(2);
         let mut laps = crate::census::Laps::start();
-        let items = std::mem::take(&mut self.deferred);
+        let mut items = std::mem::take(&mut self.deferred);
         let Some(buffer) = crate::meshrecords::records() else {
             return;
         };
@@ -6184,6 +6307,7 @@ impl State {
         lap(Step::F_WAIT);
         crate::meshrecords::clamp_to_records(list);
         let plain = (crate::meshrecords::plain_signature(false), crate::meshrecords::plain_signature(true));
+        let skip_binds = skip_binds();
         crate::cardzones::own(list, "layer: mesh records batch, compute");
         // SAFETY: an open list; the pipelines and root signatures are held by the items (and
         // the list keeps them), the arguments' places are the list's scratch; each item's root
@@ -6202,17 +6326,21 @@ impl State {
                 if let (Some(place), Some(signature), Some(gpu)) =
                     (it.place_cs, plain.0.as_ref(), crate::indirect::mesh_place(Some(places_from + k)))
                 {
-                    if it.cs.1.as_raw() as usize != root {
+                    let same_root = it.cs.1.as_raw() as usize == root;
+                    if !same_root {
                         l.SetComputeRootSignature(&it.cs.1);
                         root = it.cs.1.as_raw() as usize;
                     }
-                    replay_args(l, true, &it.compute_args, Some(it.records_cs));
+                    let prior = prev.filter(|_| skip_binds);
+                    replay_args(l, true, &it.compute_args, Some(it.records_cs), prior.filter(|_| same_root).map(|p| before(p, true)));
                     l.SetComputeRootUnorderedAccessView(it.records_cs, buffer.gpu);
                     l.SetComputeRootUnorderedAccessView(place, gpu);
                     if let Some((param, dword)) = it.base {
                         l.SetComputeRoot32BitConstant(param, 0, dword);
                     }
-                    l.SetPipelineState(&it.cs.0);
+                    if !prior.is_some_and(|p| p.cs.0.as_raw() == it.cs.0.as_raw()) {
+                        l.SetPipelineState(&it.cs.0);
+                    }
                     note_batched(list, it, "compute");
                     l.ExecuteIndirect(signature, 1, res, *at + crate::indirect::BATCH_DISPATCH_WORDS_AT, None, 0);
                     prev = Some(it);
@@ -6236,12 +6364,15 @@ impl State {
                     prev_sig = sig;
                     skip();
                 }
-                replay_args(l, true, &it.compute_args, Some(it.records_cs));
+                let prior = prev.filter(|_| skip_binds);
+                replay_args(l, true, &it.compute_args, Some(it.records_cs), prior.filter(|_| same_root).map(|p| before(p, true)));
                 if let Some((param, dword)) = it.base {
                     l.SetComputeRoot32BitConstant(param, 0, dword);
                 }
                 lap(Step::C_BASE);
-                l.SetPipelineState(&it.cs.0);
+                if !prior.is_some_and(|p| p.cs.0.as_raw() == it.cs.0.as_raw()) {
+                    l.SetPipelineState(&it.cs.0);
+                }
                 lap(Step::C_PSO);
                 note_batched(list, it, "compute");
                 l.ExecuteIndirect(signature, 1, res, *at, None, 0);
@@ -6277,14 +6408,18 @@ impl State {
                     plain.1.as_ref(),
                     crate::indirect::mesh_place(Some(places_from + k)),
                 ) {
-                    if rs.as_raw() as usize != root {
+                    let same_root = rs.as_raw() as usize == root;
+                    if !same_root {
                         l.SetGraphicsRootSignature(rs);
                         root = rs.as_raw() as usize;
                     }
-                    replay_args(l, false, &it.graphics_args, Some(param));
+                    let prior = prev.filter(|_| skip_binds);
+                    replay_args(l, false, &it.graphics_args, Some(param), prior.filter(|_| same_root).map(|p| before(p, false)));
                     l.SetGraphicsRootUnorderedAccessView(param, buffer.gpu);
                     l.SetGraphicsRootUnorderedAccessView(place, gpu);
-                    l.SetPipelineState(pso);
+                    if !prior.is_some_and(|p| p.draw.as_ref().is_some_and(|(old, _)| old.as_raw() == pso.as_raw())) {
+                        l.SetPipelineState(pso);
+                    }
                     note_batched(list, it, "draw");
                     l.ExecuteIndirect(signature, 1, res, *at + crate::indirect::BATCH_DRAW_WORDS_AT, None, 0);
                     prev = Some(it);
@@ -6308,8 +6443,11 @@ impl State {
                     prev_sig = sig;
                     skip();
                 }
-                replay_args(l, false, &it.graphics_args, Some(param));
-                l.SetPipelineState(pso);
+                let prior = prev.filter(|_| skip_binds);
+                replay_args(l, false, &it.graphics_args, Some(param), prior.filter(|_| same_root).map(|p| before(p, false)));
+                if !prior.is_some_and(|p| p.draw.as_ref().is_some_and(|(old, _)| old.as_raw() == pso.as_raw())) {
+                    l.SetPipelineState(pso);
+                }
                 lap(Step::G_PSO);
                 note_batched(list, it, "draw");
                 l.ExecuteIndirect(signature, 1, res, *at + crate::indirect::BATCH_DRAW_AT, None, 0);
@@ -6332,6 +6470,14 @@ impl State {
         // records' buffer again (`State::records_place`: as a list's first part).
         self.records_ring = (0, 0);
         lap(Step::F_TAIL);
+        ARGS.with_borrow_mut(|kept| {
+            for it in &mut items {
+                if kept.len() >= ARGS_KEPT {
+                    break;
+                }
+                kept.push((std::mem::take(&mut it.compute_args), std::mem::take(&mut it.graphics_args)));
+            }
+        });
         drop(items);
         drop(args);
         lap(Step::F_DROP);
@@ -8104,6 +8250,12 @@ impl State {
             self.before_shown_target(list, vertices == 3 && instances == 1);
         }
         let ready = self.prepare(list, false);
+        if vertices == 3
+            && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && p.room_mark
+        {
+            crate::ambient::room_marked(self.stencil.unwrap_or(0) & 8 != 0);
+        }
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
@@ -8597,6 +8749,10 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            // Indirect dispatches too: the probe rays' miss pass is one.
+            if let Some(stage) = p.stages.first() {
+                crate::ambient::dispatched(list, self, &stage.shader.hash);
+            }
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -9019,6 +9175,7 @@ fn readable(
             // the title has it: nothing to find afterwards.
             if STORES.get() {
                 shadow.gpu_writes(list, address, len);
+                crate::ambient::seen_buffer(&shadow, address, len, crate::descriptor::host::buffer_view_format(view));
             } else {
                 #[cfg(feature = "diagnostics")]
                 {
@@ -9074,6 +9231,7 @@ fn readable(
                 // mask's source (by the view's format).
                 if let Some(desc) = title_view {
                     crate::ambient::stencil_read(copy, desc[0]);
+                    crate::ambient::depth_read(copy, desc[0]);
                 }
                 // Read through a view in another format by a command that
                 // also writes it (`CS_ScreenProbes_PrefilterRadianceMips`):

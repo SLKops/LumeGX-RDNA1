@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod half_check;
 mod bindhead;
 mod recordshortcuts;
 mod tablesteps;
@@ -121,6 +122,7 @@ mod shader_manifest;
 pub mod shader_replace;
 pub mod sharpen;
 mod ambient;
+mod screenprobes;
 mod exposure;
 mod postsweep;
 mod census;

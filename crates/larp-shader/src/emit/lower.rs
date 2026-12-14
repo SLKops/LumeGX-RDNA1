@@ -164,6 +164,20 @@ pub(super) fn mesh_counts_exact() -> bool {
     })
 }
 
+/// Whether mesh records are drawn indexed (`LARP_MESH_RECORDS_INDEXED=1`, larp-gpu's
+/// `meshrecords::indexed_on`). Only then does a group write the index list: the plain draw
+/// reads the record's own packed indices, and the list was three more dwords stored for
+/// every primitive, twice (culled first, then as exported).
+pub(super) fn mesh_index_list() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_MESH_RECORDS_INDEXED").is_ok_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("on")
+        })
+    })
+}
+
 /// A mesh group's shared memory, its outputs' included (D3D12: 28 KiB).
 const MESH_GROUP_DWORDS: u32 = 28 * 1024 / 4;
 
@@ -5445,6 +5459,11 @@ impl<'a> Lower<'a> {
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        let how = super::host_half_convert(rtz);
+        if how != super::half_check::CardHalf::Off {
+            let (c, x) = (self.cur, self.as_int(f));
+            return self.s.half_by_card(c, x, rtz, how);
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -6833,7 +6852,8 @@ impl<'a> Lower<'a> {
     }
 
     /// Mesh with records: whether the group also writes the index list of an indexed draw
-    /// (`mesh_records::SLOT_MESH_INDICES`): its layout has no per-primitive outputs, it draws
+    /// (`mesh_records::SLOT_MESH_INDICES`): indexed draws are asked for ([`mesh_index_list`]),
+    /// its layout has no per-primitive outputs, it draws
     /// triangles, it declares the maxima its record has room for (none were lowered to its lane
     /// count), and every primitive of them is written (culled first, at the program's start:
     /// not so with `LARP_MESH_COUNTS=exact`, whose primitives past the count stay unwritten).
@@ -6841,7 +6861,8 @@ impl<'a> Lower<'a> {
         let (Some(Ok(layout)), Some(mesh)) = (&self.records, self.s.mesh) else {
             return false;
         };
-        layout.indexable()
+        mesh_index_list()
+            && layout.indexable()
             && mesh.topology == 2
             && !mesh_counts_exact()
             && self.mesh_counts.is_none()
@@ -12213,6 +12234,93 @@ impl<'a> Lower<'a> {
         Ok(f)
     }
 
+    /// Whether a 16-bit float operation is done in native halves here (`host_native_half`):
+    /// rounded to nearest even by the host, as MODE asks unless it asks for toward zero, and
+    /// with no output modifier.
+    fn native_half(&self, omod: u8) -> bool {
+        super::host_native_half() && self.mode16 != Some(3) && omod == 0
+    }
+
+    /// The low 16 bits of an `i32` as a native half.
+    fn as_half(&mut self, bits: V) -> V {
+        self.s.flags |= super::shader::flags::NATIVE_LOW_PRECISION;
+        let c = self.cur;
+        let (i16t, half) = (self.s.m.int(16), self.s.m.half());
+        let w = self.s.m.cast(c, Cast::Trunc, bits, i16t);
+        self.s.m.cast(c, Cast::Bitcast, w, half)
+    }
+
+    /// A native half's bits in the low 16 bits of an `i32`.
+    fn half_bits(&mut self, h: V) -> V {
+        let c = self.cur;
+        let i16t = self.s.m.int(16);
+        let w = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        self.s.m.cast(c, Cast::ZExt, w, self.s.t.i32)
+    }
+
+    /// The bits `h` of a 16-bit float source as a native half, with the abs and neg
+    /// modifiers of source `k` applied to its sign bit.
+    fn modified_half(&mut self, h: V, abs: bool, neg: bool) -> V {
+        let c = self.cur;
+        let mut h = h;
+        if abs {
+            let m = self.s.m.i32(0x7FFF);
+            h = self.s.m.bin(c, Bin::And, h, m);
+        }
+        if neg {
+            let s = self.s.m.i32(0x8000);
+            h = self.s.m.bin(c, Bin::Xor, h, s);
+        }
+        self.as_half(h)
+    }
+
+    /// Source `k` of a 16-bit float operation as a native half, with its modifiers.
+    fn half_hsrc(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let h = self.half_src(inst, k)?;
+        Ok(self.modified_half(h, v.abs >> k & 1 != 0, v.neg >> k & 1 != 0))
+    }
+
+    /// A DXIL unary, binary or tertiary float operation on native halves.
+    fn half_op(&mut self, op: u32, args: &[V]) -> V {
+        let half = self.s.m.half();
+        let kind = ["unary.f16", "binary.f16", "tertiary.f16"][args.len() - 1];
+        self.s.op(self.cur, kind, Attr::ReadNone, half, op, args)
+    }
+
+    /// The 16-bit float operation `name` (an add, multiply, max, min, multiply-add or med3) on
+    /// native halves `xs`, clamped to 0 to 1 with `clamp`; `None` for any other operation.
+    fn half_math(&mut self, name: &str, xs: &[V], clamp: bool) -> Option<V> {
+        let c = self.cur;
+        let r = match (name, xs) {
+            ("add", &[a, b]) => self.s.m.bin(c, Bin::Add, a, b),
+            ("sub", &[a, b]) => self.s.m.bin(c, Bin::Sub, a, b),
+            ("subrev", &[a, b]) => self.s.m.bin(c, Bin::Sub, b, a),
+            ("mul", &[a, b]) => self.s.m.bin(c, Bin::Mul, a, b),
+            ("max", &[a, b]) => self.half_op(35, &[a, b]),
+            ("min", &[a, b]) => self.half_op(36, &[a, b]),
+            ("fma", &[a, b, d]) => self.half_op(46, &[a, b, d]),
+            ("max3", &[a, b, d]) => {
+                let t = self.half_op(35, &[a, b]);
+                self.half_op(35, &[t, d])
+            }
+            ("min3", &[a, b, d]) => {
+                let t = self.half_op(36, &[a, b]);
+                self.half_op(36, &[t, d])
+            }
+            ("med3", &[a, b, d]) => {
+                let lo = self.half_op(36, &[a, b]);
+                let hi = self.half_op(35, &[a, b]);
+                let t = self.half_op(36, &[hi, d]);
+                self.half_op(35, &[lo, t])
+            }
+            _ => return None,
+        };
+        Some(if clamp { self.half_op(7, &[r]) } else { r })
+    }
+
     /// Writes a 16-bit result (low bits of `x`) into the destination's low
     /// half, or its high half with op_sel bit 3 (or an SDWA WORD_1 select);
     /// the other half is kept (GFX10).
@@ -12358,6 +12466,41 @@ impl<'a> Lower<'a> {
         if name == "v_cvt_f16_f32" {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
+        }
+        // Native halves: the host computes and rounds them as the console does.
+        if self.native_half(v.omod)
+            && (float2.contains(&name) || float3.contains(&name))
+            && (host_is_amd() || !name.contains("max") && !name.contains("min") && !name.contains("med"))
+        {
+            let short = name.trim_start_matches("v_").trim_end_matches("_f16");
+            let short = match short {
+                "mad" | "fmac" | "mac" => "fma",
+                s => s,
+            };
+            let mut xs = vec![self.half_hsrc(inst, 0)?, self.half_hsrc(inst, 1)?];
+            if float3.contains(&name) {
+                let acc = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
+                    // The accumulator is the destination's half that is written.
+                    let Some(Operand::Vector { reg, .. }) = v.dst else {
+                        return Err("an accumulator");
+                    };
+                    let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
+                    let x = if v.opsel >> 3 & 1 != 0 {
+                        let k16 = self.s.m.i32(16);
+                        self.s.m.bin(c, Bin::LShr, x, k16)
+                    } else {
+                        x
+                    };
+                    self.as_half(x)
+                } else {
+                    self.half_hsrc(inst, 2)?
+                };
+                xs.push(acc);
+            }
+            if let Some(r) = self.half_math(short, &xs, v.clamp) {
+                let bits = self.half_bits(r);
+                return self.write_half(inst, bits, guard);
+            }
         }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
@@ -12652,7 +12795,21 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let f32t = self.s.t.f32;
         let mut halves = Vec::new();
+        // Native halves: each half of the pair computed as the console computes it.
+        let native = float && self.native_half(v.omod) && (host_is_amd() || !matches!(op, "max_f16" | "min_f16"));
         for high in [false, true] {
+            if native {
+                let neg = if high { v.neg_hi } else { v.neg };
+                let mut xs = Vec::new();
+                for k in 0..n {
+                    let h = self.packed_src(inst, k, high, true)?;
+                    xs.push(self.modified_half(h, false, neg >> k & 1 != 0));
+                }
+                let name = op.trim_end_matches("_f16");
+                let r = self.half_math(name, &xs, v.clamp).ok_or("a packed 16-bit operation")?;
+                halves.push(self.half_bits(r));
+                continue;
+            }
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = self.packed_src(inst, k, high, float)?;

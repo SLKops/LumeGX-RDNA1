@@ -6,6 +6,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Changed
+- **Screen-probe light without ray tracing** (13/12/2026): on cards without ray queries the screen
+  probe rays (`ActivateRays` through `RayMiss`, about 5.5 ms a frame on an RX 5700 XT) are left out.
+  Our pass writes their filters' outputs instead: it places the extra probes, traces each probe's 64
+  directions against the scene depth, takes last frame's lit colour where a ray hits, the sky in
+  view where it leaves through an opening, and the probe's own mean of hits inside rooms (bit 3 of
+  the scene stencil). The title's gathers, temporal filter and lighting use that light as their
+  own. About 0.3 ms a frame; the probe chain goes from about 7.5 to 2.5 ms. The ambient fill no
+  longer draws while it runs; its light levels still feed the holds. `LARP_SCREEN_PROBES=title`
+  keeps the title's programs, `LARP_SCREEN_PROBES_TRACE=0` gives back the fill.
+- **Light holds on cards without ray tracing** (13/12/2026): the particles' light volume is held at
+  twice the light around it (it was the blue haze and floating specks in rooms) and missed
+  reflections at the light around them (`LARP_HOLD_PARTICLES`, `LARP_HOLD_REFLECTIONS`).
+- **Mesh records: corner weights and partial-sum clamps** (13/12/2026): plain records draws whose
+  pixel shader reads barycentrics get them from the vertex shader instead of a geometry stage
+  (`LARP_RECORDS_CORNER_WEIGHTS`, set by `play-rx5700xt.cmd`), and the clamps add a batch's costs
+  in eight partial sums (`LARP_CLAMP_PARTIALS=0` for the old walk). About 1.2 ms a frame less on an
+  RX 5700 XT.
+- **Mesh batches set less** (13/12/2026): a batch's replay leaves out the root arguments and the
+  pipeline the item before set the same (`LARP_MESH_SKIP_BINDS`), and a gathered execution no
+  longer sets its pipelines before the replay does (`LARP_MESH_DEFER_PIPELINE`). Less of the
+  recording threads' time.
+- **Mesh records: less work for what is not drawn** (13/12/2026): the vertex shader drops a culled
+  primitive before it reads its values, and the compute pass writes its index list only with
+  `LARP_MESH_RECORDS_INDEXED=1`. A primitive's edge flags are left out of its vertex indices
+  (`LARP_MESH_EDGE_FLAGS=0` for the old reading). Shaders are translated again once.
 - **Mesh records batches** (12/12/2026): records are stored component-major; batched
   `ExecuteIndirect`s no longer set a root argument; viewport, scissor, blend, depth bounds and
   stencil changes no longer end a batch unless the value changes; direct mesh dispatches join the
@@ -15,13 +40,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Up to 128 mesh executions a batch** (12/12/2026), up from 32. In the city most batches ended
   only because they were full. The largest batch took 62 MB of its 128 MB half. About +1.5 to
   +2.5 fps in the heaviest scenes on an RX 5700 XT.
-- **Fog local lights and screen probe rays left out on cards without ray tracing** (12/12/2026):
-  the probe rays all miss there, and the fog's lamp glow cost about 4.3 ms a frame.
-  `LARP_FOG_LOCAL_LIGHTS=1` and `LARP_SCREEN_PROBE_RAYS=1` keep them.
+- **Fog local lights left out on cards without ray tracing** (12/12/2026): the fog's lamp glow
+  cost about 4.3 ms a frame. `LARP_FOG_LOCAL_LIGHTS=1` keeps it.
 - **Cheaper shader forms on AMD** (12/12/2026): a legacy multiply by a constant is one exact
   multiply-add, constants stay float constants, AMD's own max/min, fract and clamp, a sign test
   on raw offsets, no 2 GB offset clamp, and four-dword buffer loads. Shaders are translated again
   once.
+- **Native half math** (12/12/2026): on cards with native 16-bit shader ops the console's
+  16-bit float math runs as half math instead of f32 math plus a long rounding sequence. The
+  face rig's matrix programs drop from about 30,000-58,000 card instructions to 1,500-2,600.
+- **Half conversions by the card** (12/12/2026): a startup check runs the card's f32 to f16
+  conversions on the edge cases, and native half math into the subnormal range, and compares
+  them with the console's bits; only what matches is used. On AMD the plain round-to-nearest
+  conversion rounds toward zero, so rounding to nearest is the card's toward-zero conversion
+  rounded by its remainder (about 17 operations instead of 43). The main mesh pixel shader goes
+  from 4,316 to 3,060 card instructions, the tree imposters from 4,222 to 3,005. Shaders are
+  translated again once.
 - `LARP_MESH_STEPS` now names what ended each mesh batch, and `LARP_CARD_TIMES` reports the most
   records-buffer bytes one batch took.
 

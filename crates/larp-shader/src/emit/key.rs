@@ -44,8 +44,10 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("bvh_fences", 1),
     // `LARP_MESH_COUNTS=exact`.
     ("mesh_counts_exact", 1),
-    // `LARP_MESH_EDGE_FLAGS=1`.
+    // Corner indices without their edge flags (`mesh_edge_flags`, on by default).
     ("mesh_edge_flags", 1),
+    // Mesh records with an index list (`LARP_MESH_RECORDS_INDEXED=1`).
+    ("mesh_index_list", 1),
     // Pixel programs' non-uniform heap indices read as one value for the wave
     // (`shader::ps_nonuniform_first_lane`, AMD RDNA 1 by default).
     ("nonuniform_first_lane", 1),
@@ -66,6 +68,7 @@ fn takes(name: &str) -> bool {
         "bvh_fences" => lower::bvh_fences_enabled(),
         "mesh_counts_exact" => lower::mesh_counts_exact(),
         "mesh_edge_flags" => super::mesh_edge_flags(),
+        "mesh_index_list" => lower::mesh_index_list(),
         "nonuniform_first_lane" => super::shader::ps_nonuniform_first_lane(),
         "empty_walks" => lower::empty_walks(),
         _ => true,

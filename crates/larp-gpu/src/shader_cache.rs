@@ -128,6 +128,15 @@ fn host_values(hash: &mut blake3::Hasher) {
     if larp_shader::emit::host_native_float() {
         hash.update(b"LARP_AMD_NATIVE_FLOAT=1");
     }
+    if larp_shader::emit::host_native_half() {
+        hash.update(b"LARP_NATIVE_HALF=1");
+    }
+    for rtz in [false, true] {
+        let how = larp_shader::emit::host_half_convert(rtz);
+        if how != larp_shader::emit::half_check::CardHalf::Off {
+            hash.update(format!("LARP_HALF_CONVERT {rtz} {how:?}").as_bytes());
+        }
+    }
     hash.update(&[
         u8::from(larp_shader::emit::shift_sign_test()),
         u8::from(larp_shader::emit::raw_unclamped()),
