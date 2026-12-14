@@ -101,6 +101,19 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Exact Cause:** The game could not set up your default playback device (it uses Windows spatial audio, `ISpatialAudioClient`, on it) and went on without an audio output. In that mode its audio mix takes the audio stream lock and returns without giving it back (a bug in the game that a console never reaches). The audio thread then waits on that lock forever, nothing empties the effect command buffers the game fills every tick, and the game breaks when one is full.
 - **Fix:** Fixed in larp: the game's early return now goes through its own unlocking exit, so the game keeps running. It has no sound while it has no output, and the log says so (`audio: the title found no audio output it could use`); it may stay silent until the playback device changes or you restart the game. What may help: on the one PC where this was seen, the default playback device had never had its spatial sound set, and setting it once (**Settings → System → Sound → your device → Spatial sound → Windows Sonic for Headphones**, then back to **Off** if you like) made the game's setup succeed from then on. Which step of the setup failed there is not known.
 
+### `+0x4da6315` — Crashes Mid-Game While the World Streams In
+- **Registers:** `r11 = 0x50000000`, a small `rdx = rdi` (e.g. `0x5003`)
+- **Exact Cause:** A damaged block in one of the big game archives. Just before the crash `play.log` has a line like `dstorage: request failed: zlib ... offset=18222034960 source_size=174460 destination_size=262144 ... hr=0x8007000d`: the compressed bytes the game read there do not unpack. The game then builds a model from them and stops at its own check of the model's internal pointers (`+0x4da6315`; one pointed nowhere). Seen on an RX 5700 XT (LumeGX-RDNA1 #14) with a damaged **`levels.rpf`**; the same block of a good copy unpacks to exactly the size asked. Newer builds name the file on that line (`file=...`) and say the file is most likely damaged.
+- **Fix:** Run a **Force Recheck** in your torrent client on the game folder, or copy the named archive again from a complete game package. `levels.rpf` is `76,155,065,056` bytes. To check only the block from the example above (Data Version `930.048.020`), in PowerShell:
+  ```powershell
+  $p = 'C:\path\to\game\levels.rpf'
+  $f = [IO.File]::OpenRead($p); $f.Position = 18222034960
+  $b = New-Object byte[] 174460; $n = $f.Read($b, 0, $b.Length); $f.Close()
+  (Get-Item $p).Length
+  -join ([Security.Cryptography.SHA256]::Create().ComputeHash($b, 0, $n) | % { $_.ToString('X2') })
+  ```
+  A good file prints `76155065056` and `285558492EC90CBBC035953AFDFAF3DD8EEC897F732885E2D4623C912028D7A0`.
+
 ### `+0x2215c35` or `+0x23cf683` — Freeze for 30 Seconds Followed by Crash
 - **Exact Cause:** The title's 30-second hang watchdog fired because the main loop stalled (usually heavy first-time shader compilation or disk I/O stall).
 - **To see what stalled:** `set LARP_STACKS_AT_KILL=1` prints every thread's stack at the kill. **To ride out a stall:** `set LARP_TITLE_WATCHDOG=0` tells the watchdog to quit (a real hang then no longer ends by itself).

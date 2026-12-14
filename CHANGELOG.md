@@ -5,6 +5,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.0.8-beta.3] - 2026-12-14
+
+- New launcher: LumeGX Vista Community 3.1.0 by dgm21 (https://github.com/dgm21/LumeGX-Vista, GPL-3.0-or-later), with English, Spanish and Brazilian Portuguese, Community, Lab, Tools, backups and recovery. Credits in `apps/larp-launcher/CREDITS.md`.
+- The launcher keeps HelixSR's Preset K "Get it" row and updates itself from this repository; launcher and engine releases are kept apart.
+- A failed DirectStorage read names its file and calls a file that does not inflate damaged (LumeGX-RDNA1 #14).
+- Interior lighting retuned within the daylight profile (local light grid, contact shadows, highlight reflection and glow, adaptive floor).
+- Mesh batch replay reorganized (per-thread argument pool, captured compute roots); new experimental switches stay off by default: grouped draws, scalar clamp, texture submit drain, small-cull trial, Anti-Lag 2 alternation, submit gaps and thread CPU timings.
+- See [installation and notes](docs/beta-1.0.8.md) in Portuguese and English.
+
 ## [1.0.8-beta.2] - 2026-12-13
 
 - Defer pipeline installation for batched mesh records until replay. Add an independent Advanced toggle and invalidate the cached pipeline even when binding fails.
@@ -55,6 +64,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the script program running, the mission and its stage, the animated scene, the player's position).
   A crash inside the title's script interpreter (`+0x3de5030`, `+0x3de5cea`, LumeGX-RDNA1 #7, #8)
   names nothing else. The minidump beside them is left out.
+- **A "Get it" button for Preset K in the LumeGX launcher** (13/12/2026): the launcher's HelixSR
+  install builds the network only, so a PC that got DLSS from the launcher never had `bin\helixsr\k`
+  and never saw the DLSS network choice. With HelixSR in place and Preset K not, Tools, Status has a
+  row with its own button: it fetches HelixSR's release again and runs its setup with
+  `--fg-only --preset-k` (Preset K alone, NVIDIA's DLL fetched, used once and deleted), checks
+  `--status` for `k=1`, and puts `k` in place whole or not at all, keeping an earlier `helixsr.ini`.
+  The Quality page says where to get it while it is missing.
 - **HelixSR's Preset K as the DLSS network in the LumeGX launcher** (10/12/2026): once HelixSR's
   setup has built its optional Preset K (NVIDIA's DLSS 4 transformer network, `--preset-k`) into
   `bin\helixsr\k`, the Quality page shows a DLSS network choice: Model E (HelixSR's DLSS network, the
@@ -127,7 +143,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   game folder, the options, the downloads (Agility SDK, FSR, DLSS, Intel XeSS frame generation from
   Intel's XeSS SDK v3.0.2 release, checked by SHA-256 and signature) and PLAY. The XeSS picker (2x to
   4x) sets `LARP_XESS_FG` and `LARP_XESS_PATH` (`crates/larp-gpu/src/xefg.rs`, already here). Beside
-  `larp.exe` in `targetelease` it uses the layer's own folder (`%LOCALAPPDATA%\larp`: settings,
+  `larp.exe` in `target\release` it uses the layer's own folder (`%LOCALAPPDATA%\larp`: settings,
   pipelines and logs kept) and starts the game as `play-rx5700xt.cmd` does (Series S, stream budget
   2500, `LARP_PIPELINE_HOLD=drawn`, two background workers, the replacement shaders, FSR from
   `binsr`). Its defaults are the RX 5700 XT's (FSR balanced, 40 FPS, sharpening 1, key prompts, a
@@ -289,6 +305,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   some 15 s at 2.5 fps and the game came back to 12-19 fps, where it used to stay at ~5 fps until a
   restart; a run with the old priority to compare is still to be made. `LARP_RESIDENCY_ALIAS_POOL=0`
   leaves the default.
+- **A failed DirectStorage read names its file, and a game file that does not inflate is called
+  damaged** (11/12/2026, LumeGX-RDNA1 #14): a player's RX 5700 XT broke at `+0x4da6315` (`0x80000003`)
+  47 minutes into a run, 70 ms after the run's only `dstorage: request failed: zlib` (`offset=18222034960`,
+  `hr=0x8007000d`). The line said no file (`name=""` is the request's own name, which the title leaves
+  empty). The block at that offset of a good `levels.rpf` inflates to exactly the 262,144 bytes asked, so
+  the player's copy was damaged there. The title then fixed up the pointers of a resource built from the
+  bytes that did not inflate, and its check (`+0x4da6315`: no chunk of the resource holds the pointer)
+  broke. The line now has `file=` (the path the title opened, in lower case). When zlib data from a file
+  does not inflate, or a file ends before the read, the line also says the file is most likely damaged
+  or cut short and to check the game's files. BCPack's own errors say nothing more (they may be the
+  decoder's). `docs/troubleshooting-and-crashes.md` has the offset, with a PowerShell check of that block.
 - **A GPU crash in a mesh program run as records leaves its pipelines out at the next start**
   (11/12/2026, a player's RX 5700 on LumeGX 1.0.3): entering a trailer in the first mission (the
   pilot's rescue) removed the device three times, each at `95a773fcf109943d`

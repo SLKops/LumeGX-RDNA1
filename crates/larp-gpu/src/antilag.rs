@@ -41,6 +41,9 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use windows::core::{GUID, HRESULT, Interface};
 
+mod trial;
+pub(crate) use trial::window;
+
 /// `IAmdExtAntiLagApi` (`44085fbe-e839-40c5-bf38-0ebc5ab4d0a6`).
 const IID_ANTI_LAG: GUID = GUID::from_u128(0x44085fbe_e839_40c5_bf38_0ebc5ab4d0a6);
 
@@ -223,23 +226,32 @@ pub fn tick_start() {
     // Off, and the driver is not on (never told, or already told off):
     // nothing to load or take back. This is all a tick costs without the
     // option, before and after it was ever on.
-    if !wanted && GIVEN.load(Relaxed) != MODE_ON {
+    if !wanted && GIVEN.load(Relaxed) != MODE_ON && trial::active().is_none() {
         return;
     }
     let run = should_run(wanted, fg_enabled());
+    if let Some(trial) = trial::active() {
+        trial::measure(trial, run, |enabled| give(enabled, enabled));
+    } else {
+        give(wanted, run);
+    }
+}
+
+/// Whether the driver accepted the requested state at this tick.
+fn give(wanted: bool, run: bool) -> bool {
     let mode = if run { MODE_ON } else { MODE_OFF };
     let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
     let given = GIVEN.load(Relaxed);
     // Off, and the driver already knows (or was never told): nothing more
     // to say.
     if !run && given != MODE_ON {
-        return;
+        return given == MODE_OFF;
     }
     // Only a tick that runs Anti-Lag 2 may create the interface: frame
     // generation starting or the option going off uses the one there is.
     let fresh = run && API.get().is_none();
     let Some(api) = api(run) else {
-        return;
+        return false;
     };
     // An interface made at this tick was given MODE_ON by `create`: that was
     // this tick's Update, and a second would count as another frame.
@@ -259,6 +271,7 @@ pub fn tick_start() {
     }
     ASKED.store(wanted, Relaxed);
     GIVEN.store(mode, Relaxed);
+    hr.is_ok()
 }
 
 #[cfg(test)]

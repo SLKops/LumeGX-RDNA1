@@ -16,6 +16,8 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod submitgap;
+mod texturesubmit;
 mod bindhead;
 mod recordshortcuts;
 mod tablesteps;

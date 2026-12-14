@@ -1,154 +1,286 @@
-//! Updates: the latest release by the release page's redirect (GitHub's API only when there is
-//! none: it answers 60 requests an hour per address), and the update installed over this folder.
-
+//! Only canonical numeric releases from the project or the publisher pinned at build time.
+use crate::paths::LAUNCHER_EXE;
+use crate::paths::{RELEASE_API, RELEASE_DOWNLOAD, RELEASE_LATEST, Root};
+use anyhow::{Context, ensure};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-use crate::paths::{LAUNCHER_EXE, RELEASE_API, RELEASE_DOWNLOAD, RELEASE_LATEST, Root};
-use crate::services::robocopy;
+pub const VISTA: &str = "3.1.0";
+/// Vista's own update channel: this project's repository (the engine's too) unless a build
+/// pins another one. Each channel there keeps only the releases that carry its own file.
+pub const PUBLISHER: Option<&str> = match option_env!("VISTA_RELEASE_REPO") {
+    Some(repo) => Some(repo),
+    None => Some("gabztoo/LumeGX-RDNA1"),
+};
+pub type Progress = std::sync::Arc<std::sync::Mutex<String>>;
+type Base = (u32, u32, u32);
+type Rank = (Base, Option<u32>);
 
-/// A release's version as numbers (`v1.5.6` or `1.5.6`).
-pub fn version_of(text: &str) -> Option<(u32, u32, u32)> {
-    let t = text.trim().trim_start_matches('v');
-    let mut p = t.split('.');
-    let a = p.next()?.parse().ok()?;
-    let b = p.next()?.parse().ok()?;
-    let c = p.next()?.parse().ok()?;
-    p.next().is_none().then_some((a, b, c))
+pub fn version_of(text: &str) -> Option<Base> {
+    let mut p = text
+        .trim()
+        .strip_prefix('v')
+        .unwrap_or(text.trim())
+        .split('.');
+    let result = (
+        p.next()?.parse().ok()?,
+        p.next()?.parse().ok()?,
+        p.next()?.parse().ok()?,
+    );
+    p.next().is_none().then_some(result)
 }
-
-/// The stable channel may replace a beta of the same version, never a
-/// newer beta with an older stable. Release tags themselves stay strict.
-pub fn newer_stable(installed: &str, stable: (u32, u32, u32)) -> bool {
-    if let Some((base, n)) = installed.trim().split_once("-beta.") {
-        return n.parse::<u32>().is_ok() && version_of(base).is_some_and(|v| stable >= v);
-    }
-    version_of(installed).is_some_and(|v| stable > v)
+fn parse(s: &str) -> Option<Rank> {
+    let s = s.trim().strip_prefix('v').unwrap_or(s.trim());
+    let (base, beta) = match s.split_once("-beta.") {
+        Some((base, n)) => {
+            let b = n.parse::<u32>().ok()?;
+            if b == 0 || b.to_string() != n {
+                return None;
+            }
+            (base, Some(b))
+        }
+        None => (s, None),
+    };
+    let v = version_of(base)?;
+    (format!("{}.{}.{}", v.0, v.1, v.2) == base).then_some((v, beta))
 }
-
+fn rank(v: Rank) -> (Base, bool, u32) {
+    (v.0, v.1.is_none(), v.1.unwrap_or(0))
+}
+pub fn newer_stable(installed: &str, stable: Base) -> bool {
+    parse(installed).is_some_and(|v| rank((stable, None)) > rank(v))
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
-    pub version: (u32, u32, u32),
+    pub version: Base,
     pub tag: String,
+    pub vista: bool,
+    pub restore: Option<PathBuf>,
+    pub date: String,
+    pub body: String,
+    pub bytes: u64,
+    pub ready: bool,
+    pub lab_package: bool,
 }
-
 impl Release {
     pub fn version_text(&self) -> String {
-        format!("{}.{}.{}", self.version.0, self.version.1, self.version.2)
+        self.tag.trim_start_matches('v').to_owned()
     }
     pub fn name(&self) -> String {
-        format!("LumeGX-{}.zip", self.version_text())
+        if self.vista {
+            format!("LumeGX-Vista-{}.exe", self.version_text())
+        } else {
+            format!("LumeGX-{}.zip", self.version_text())
+        }
     }
     pub fn zip_url(&self) -> String {
-        format!("{RELEASE_DOWNLOAD}/{}/{}", self.tag, self.name())
+        let base = if self.vista {
+            format!(
+                "https://github.com/{}/releases/download",
+                PUBLISHER.unwrap_or_default()
+            )
+        } else {
+            RELEASE_DOWNLOAD.to_string()
+        };
+        format!("{base}/{}/{}", self.tag, self.name())
+    }
+    pub fn beta(&self) -> bool {
+        self.tag.contains("-beta.")
+    }
+    pub fn newer(&self, installed: &str) -> bool {
+        parse(installed)
+            .zip(parse(&self.tag))
+            .is_some_and(|(a, b)| rank(b) > rank(a))
     }
 }
-
+pub fn from_tag(tag: &str) -> Option<Release> {
+    let (version, _) = parse(tag)?;
+    Some(Release {
+        version,
+        tag: tag.trim().into(),
+        vista: false,
+        restore: None,
+        date: String::new(),
+        body: String::new(),
+        bytes: 0,
+        ready: true,
+        lab_package: false,
+    })
+}
 pub fn release_of_tag(tag: &str) -> Option<Release> {
-    Some(Release { version: version_of(tag)?, tag: tag.trim().to_owned() })
+    from_tag(tag).filter(|r| !r.beta())
 }
-
-/// The latest release (`Ok(None)`: none the launcher can read).
-pub fn latest() -> anyhow::Result<Option<Release>> {
-    match larp_net::location(RELEASE_LATEST) {
-        Ok(to) => {
-            let tag = to.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_owned();
-            if let Some(r) = release_of_tag(&tag) {
-                return Ok(Some(r));
-            }
-        }
-        Err(e) => {
-            // No redirect (GitHub changed the page?): the API, once.
-            let json = larp_net::text(RELEASE_API).map_err(|_| e)?;
-            return Ok(tag_in_json(&json).and_then(|t| release_of_tag(&t)));
-        }
+#[derive(Default)]
+pub struct Catalog {
+    pub history: Vec<Release>,
+    pub fallback: bool,
+}
+impl Catalog {
+    pub fn candidate(&self, beta: bool) -> Option<&Release> {
+        self.history.iter().find(|r| beta || !r.beta())
     }
-    let json = larp_net::text(RELEASE_API)?;
-    Ok(tag_in_json(&json).and_then(|t| release_of_tag(&t)))
 }
-
-/// The `tag_name` of a release's JSON.
-fn tag_in_json(json: &str) -> Option<String> {
-    let at = json.find("\"tag_name\"")? + "\"tag_name\"".len();
-    let rest = json[at..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
-    Some(rest[..rest.find('"')?].to_owned())
-}
-
-/// What the installation is doing, for the window.
-pub type Progress = std::sync::Arc<std::sync::Mutex<String>>;
-
-/// Downloads, checks and installs `release` over the launcher's folder; `Ok(())` when done. The
-/// running launcher is renamed (`LumeGX Launcher.exe.old`, deleted at the next start) so that
-/// the release's can take its place.
-pub fn install(root: &Root, release: &Release, progress: &Progress) -> anyhow::Result<()> {
-    use anyhow::{Context, bail};
-    if crate::paths::game_running() {
-        bail!("{}", "close the game first");
-    }
-    let say = |s: String| {
-        if let Ok(mut p) = progress.lock() {
-            *p = s;
+fn decode(json: &str, vista: bool) -> anyhow::Result<Catalog> {
+    let data: Vec<Value> = serde_json::from_str(json)?;
+    let mut history = Vec::new();
+    for row in data {
+        if row["draft"] == true {
+            continue;
         }
+        let Some(mut item) = row["tag_name"].as_str().and_then(from_tag) else {
+            continue;
+        };
+        if item.beta() != (row["prerelease"] == true) {
+            continue;
+        }
+        item.vista = vista;
+        item.date = row["published_at"]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .take(10)
+            .collect();
+        item.body = row["body"]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .take(30000)
+            .collect();
+        let assets = row["assets"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        item.lab_package = vista && item.tag == crate::lab::TAG && assets.iter().any(|a| {
+            a["name"] == crate::lab::PACK && a["size"].as_u64() == Some(crate::lab::ZIP_BYTES)
+        });
+        let name = item.name();
+        item.bytes = assets
+            .iter()
+            .find(|a| a["name"] == name)
+            .and_then(|a| a["size"].as_u64())
+            .unwrap_or_default();
+        let checksum = format!("{name}.sha256");
+        item.ready = item.bytes > 0 && assets.iter().any(|a| a["name"] == checksum);
+        // One repository for both channels: a Vista release lacks the engine's zip and an
+        // engine release lacks Vista's exe; neither is listed in the other channel.
+        let other_channel = assets.iter().any(|a| {
+            a["name"].as_str().is_some_and(|n| n.starts_with("LumeGX-Vista-") && n.ends_with(".exe"))
+        });
+        if item.bytes == 0 && !item.lab_package && (vista || other_channel) {
+            continue;
+        }
+        history.push(item);
+    }
+    history.sort_by_key(|r| std::cmp::Reverse(parse(&r.tag).map(rank)));
+    ensure!(!history.is_empty(), "GitHub · no compatible releases");
+    Ok(Catalog {
+        history,
+        fallback: false,
+    })
+}
+pub fn catalog(vista: bool, beta: bool) -> anyhow::Result<Catalog> {
+    let repo = if vista {
+        PUBLISHER.context("Vista · offline")?
+    } else {
+        "gabztoo/LumeGX-RDNA1"
     };
-    let work = std::env::temp_dir().join(format!("larp-update-{}", release.version_text()));
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work)?;
-    let result = (|| -> anyhow::Result<()> {
-        let zip = work.join(release.name());
-        larp_net::download(&release.zip_url(), &zip, |done, total| {
-            say(match total {
-                Some(t) if t > 0 => format!("{} / {} MB", done >> 20, t >> 20),
-                _ => format!("{} MB", done >> 20),
-            });
-        })?;
-        let sum = larp_net::text(&format!("{}.sha256", release.zip_url()))?;
-        let want = sum.split_whitespace().next().unwrap_or_default().to_ascii_uppercase();
-        let got = larp_net::sha256_file(&zip)?;
-        if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit()) || got != want {
-            bail!("SHA-256 {got}, expected {want}");
+    let result = larp_net::text(&format!(
+        "https://api.github.com/repos/{repo}/releases?per_page=30"
+    ))
+    .and_then(|s| decode(&s, vista));
+    result.or_else(|err| public_feed(repo, vista, beta).map_err(|_| err))
+}
+// Atom provides the release list without the API's request budget. Only
+// include stable versions up to the independently confirmed latest redirect.
+fn atom(xml: &str, stable: Option<Release>, vista: bool) -> Catalog {
+    let mut history = Vec::new();
+    for entry in xml.split("<entry>").skip(1) {
+        let Some(id) = entry
+            .split_once("<id>")
+            .and_then(|(_, s)| s.split_once("</id>"))
+            .map(|(s, _)| s)
+        else {
+            continue;
+        };
+        let Some(mut item) = id.rsplit('/').next().and_then(from_tag) else {
+            continue;
+        };
+        if !item.beta() && !stable.as_ref().is_some_and(|s| item.version <= s.version) {
+            continue;
         }
-        say("unzip".into());
-        let x = work.join("x");
-        larp_net::unzip(&zip, &x, &[])?;
-        let version = std::fs::read_to_string(x.join("VERSION")).ok().and_then(|t| t.lines().next().map(|l| l.trim().to_owned()));
-        if !x.join("bin").join("larp.exe").is_file() || version.is_none() {
-            bail!("the zip is not a LumeGX release folder");
-        }
-        if version.as_deref() != Some(release.version_text().as_str()) {
-            bail!("the zip's VERSION is not the release's");
-        }
-        say("copy".into());
-        // The replacement shaders as the release has them (a shader dropped there must go).
-        let code = robocopy(&x.join("bin").join("shader-replace"), &root.dir.join("bin").join("shader-replace"), &["/MIR"]);
-        if code >= 8 {
-            bail!("robocopy {code} (shader-replace)");
-        }
-        // This launcher out of the way of the release's (a running executable can be renamed,
-        // not written over).
-        let me = std::env::current_exe().context("the launcher's own path")?;
-        let target = root.dir.join(LAUNCHER_EXE);
-        if x.join(LAUNCHER_EXE).is_file() && same_file(&me, &target) {
-            let old = old_path(&target);
-            let _ = std::fs::remove_file(&old);
-            std::fs::rename(&target, &old).context("renaming the running launcher")?;
-        }
-        // The rest copied over, adding and replacing only: data, cache, logs, launcher.ini and the
-        // downloaded DLLs are not in the zip and stay.
-        let shaders = x.join("bin").join("shader-replace");
-        let code = robocopy(&x, &root.dir, &["/E", "/XD", &shaders.display().to_string()]);
-        if code >= 8 {
-            bail!("robocopy {code}");
-        }
-        Ok(())
-    })();
-    let _ = std::fs::remove_dir_all(&work);
-    result
+        item.vista = vista;
+        item.ready = false;
+        item.date = entry
+            .split_once("<updated>")
+            .map(|(_, s)| s.chars().take(10).collect())
+            .unwrap_or_default();
+        history.push(item);
+    }
+    if let Some(mut r) = stable
+        && !history.iter().any(|v| v.tag == r.tag)
+    {
+        r.vista = vista;
+        r.ready = false;
+        history.push(r)
+    }
+    history.sort_by_key(|r| std::cmp::Reverse(parse(&r.tag).map(rank)));
+    Catalog {
+        history,
+        fallback: true,
+    }
+}
+fn public_feed(repo: &str, vista: bool, beta: bool) -> anyhow::Result<Catalog> {
+    let base = format!("https://github.com/{repo}/releases");
+    let stable = larp_net::location(&format!("{base}/latest"))
+        .ok()
+        .and_then(|url| {
+            url.trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .and_then(release_of_tag)
+        });
+    let xml = larp_net::text(&format!("{base}.atom"));
+    if beta {
+        ensure!(xml.is_ok(), "GitHub · beta feed")
+    }
+    let mut feed = atom(&xml.unwrap_or_default(), stable, vista);
+    // The feed has no file lists: in the shared repository Vista's tags are 3.x and up, the
+    // engine's below.
+    feed.history
+        .retain(|r| version_of(&r.tag).is_some_and(|(major, _, _)| (major >= 3) == vista));
+    let r = feed
+        .history
+        .iter_mut()
+        .find(|r| beta || !r.beta())
+        .context("GitHub · releases")?;
+    let url = r.zip_url();
+    r.ready = larp_net::text(&format!("{url}.sha256"))
+        .ok()
+        .and_then(|s| {
+            s.trim_start_matches('\u{feff}')
+                .split_whitespace()
+                .next()
+                .map(|t| t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+        .unwrap_or(false);
+    Ok(feed)
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => false,
+pub fn latest() -> anyhow::Result<Option<Release>> {
+    if let Ok(url) = larp_net::location(RELEASE_LATEST)
+        && let Some(r) = url
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .and_then(release_of_tag)
+    {
+        return Ok(Some(r));
     }
+    let data: Value = serde_json::from_str(&larp_net::text(RELEASE_API)?)?;
+    Ok(data["tag_name"].as_str().and_then(release_of_tag))
+}
+pub fn install(root: &Root, release: &Release, progress: &Progress) -> anyhow::Result<()> {
+    crate::recovery::install(root, release, progress)
 }
 
 pub fn old_path(exe: &Path) -> PathBuf {
@@ -174,6 +306,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn experiment_is_only_offered_for_the_pinned_vista_release() {
+        let json=serde_json::json!([{"tag_name":crate::lab::TAG,"assets":[{"name":crate::lab::PACK,"size":crate::lab::ZIP_BYTES}]}]).to_string();
+        assert!(decode(&json,true).unwrap().candidate(false).unwrap().lab_package);
+        assert!(!decode(&json,false).unwrap().candidate(false).unwrap().lab_package);
+        // Another tag with only that package carries no Vista exe: not listed at all.
+        assert!(decode(&json.replace(crate::lab::TAG,"v3.2.0"),true).is_err());
+    }
+    #[test]
+    fn shared_repository_keeps_each_channel_apart() {
+        let json = serde_json::json!([
+            {"tag_name":"v3.1.1","assets":[{"name":"LumeGX-Vista-3.1.1.exe","size":20},{"name":"LumeGX-Vista-3.1.1.exe.sha256"}]},
+            {"tag_name":"v1.0.9","assets":[{"name":"LumeGX-1.0.9.zip","size":30},{"name":"LumeGX-1.0.9.zip.sha256"}]}
+        ])
+        .to_string();
+        let vista = decode(&json, true).unwrap();
+        assert_eq!(vista.history.iter().map(|r| r.tag.as_str()).collect::<Vec<_>>(), ["v3.1.1"]);
+        assert!(vista.history[0].ready);
+        let engine = decode(&json, false).unwrap();
+        assert_eq!(engine.history.iter().map(|r| r.tag.as_str()).collect::<Vec<_>>(), ["v1.0.9"]);
+    }
+    #[test]
     fn stable_channel_respects_beta_versions() {
         assert!(!newer_stable("1.0.8-beta.1", (1, 0, 7)));
         assert!(newer_stable("1.0.8-beta.1", (1, 0, 8)));
@@ -190,7 +343,63 @@ mod tests {
         assert_eq!(version_of("v2026.12.06.1"), None);
         assert!(version_of("v1.5.6").unwrap() > version_of("1.5.5").unwrap());
         let r = release_of_tag("v1.5.6").unwrap();
-        assert_eq!(r.zip_url(), "https://github.com/gabztoo/LumeGX-RDNA1/releases/download/v1.5.6/LumeGX-1.5.6.zip");
-        assert_eq!(tag_in_json(r#"{"url":"x","tag_name": "v1.5.6","name":"y"}"#).as_deref(), Some("v1.5.6"));
+        assert_eq!(
+            r.zip_url(),
+            "https://github.com/gabztoo/LumeGX-RDNA1/releases/download/v1.5.6/LumeGX-1.5.6.zip"
+        );
     }
 }
+
+#[cfg(test)]
+mod channel_tests {
+    use super::*;
+    #[test]
+    fn stable_over_beta_and_numeric_beta_order() {
+        assert!(from_tag("v1.0.8").unwrap().newer("1.0.8-beta.12"));
+        assert!(from_tag("v1.0.8-beta.10").unwrap().newer("1.0.8-beta.2"));
+        assert!(!from_tag("v1.0.8-beta.2").unwrap().newer("1.0.8"));
+        assert!(!from_tag("v1.0.7").unwrap().newer("1.0.8-beta.1"));
+        assert!(from_tag("v1.0.8-beta.2/other").is_none());
+    }
+    #[test]
+    fn channels_filter_drafts_and_require_matching_assets() {
+        let data = r#"[{"tag_name":"v1.0.9","draft":true},{"tag_name":"v1.0.7"},{"tag_name":"v1.0.8-beta.1","prerelease":true,"assets":[{"name":"LumeGX-1.0.8-beta.1.zip","size":20},{"name":"LumeGX-1.0.8-beta.1.zip.sha256"}]}]"#;
+        let c = decode(data, false).unwrap();
+        assert_eq!(c.candidate(false).unwrap().tag, "v1.0.7");
+        assert!(!c.candidate(false).unwrap().ready);
+        let beta = c.candidate(true).unwrap();
+        assert!(beta.ready);
+        assert_eq!(beta.name(), "LumeGX-1.0.8-beta.1.zip");
+    }
+    #[test]
+    fn launcher_release_uses_a_separate_executable() {
+        let c=decode(r#"[{"tag_name":"v3.0.1","assets":[{"name":"LumeGX-Vista-3.0.1.exe","size":20},{"name":"LumeGX-Vista-3.0.1.exe.sha256"}]}]"#,true).unwrap();
+        let item = c.candidate(false).unwrap();
+        assert!(item.ready && item.vista && item.newer("3.0.0"));
+    }
+}
+
+#[cfg(test)]
+mod atom_tests {
+    use super::*;
+    #[test]
+    fn feed_rejects_unconfirmed_stable_and_unsafe_tags() {
+        let xml = "<entry><id>repo/v2.0.0</id></entry><entry><id>repo/v1.0.9-beta.2</id><updated>2026-12-13T04:11:12Z</updated></entry><entry><id>repo/v1.0.9-beta.1?x</id></entry>";
+        let cat = atom(xml, from_tag("v1.0.8"), false);
+        assert_eq!(cat.history.len(), 2);
+        assert_eq!(cat.candidate(false).unwrap().tag, "v1.0.8");
+        assert_eq!(cat.candidate(true).unwrap().date, "2026-12-13");
+    }
+    #[test]
+    #[ignore = "explicit public feed test"]
+    fn github_public_channels() -> anyhow::Result<()> {
+        for beta in [true, false] {
+            let result = public_feed("gabztoo/LumeGX-RDNA1", false, beta)?;
+            let r = result.candidate(beta).unwrap();
+            println!("{} · checksum available {}", r.tag, r.ready);
+            ensure!(r.ready, "SHA-256 · {}", r.tag);
+        }
+        Ok(())
+    }
+}
+

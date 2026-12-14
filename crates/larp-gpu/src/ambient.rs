@@ -308,8 +308,8 @@ fn meter_levels(floor: f32, upper: f32, adaptive: bool) -> (f32, f32) {
 fn daylight_levels(upper: f32) -> (f32, f32) {
     let normal = floor_at_ceiling(DEFAULT_FLOOR, 3.0);
     let ev = upper.clamp(crate::exposure::DAYLIGHT_CAP, 3.0);
-    let low = normal.max(0.92 * (crate::exposure::DAYLIGHT_CAP - ev).exp2());
-    let power = DEFAULT_AO_POWER - 0.25 * (low - normal) / (0.92 - normal);
+    let low = normal.max(0.44 * (crate::exposure::DAYLIGHT_CAP - ev).exp2());
+    let power = DEFAULT_AO_POWER - 0.25 * (low - normal) / (0.44 - normal);
     (low, power)
 }
 
@@ -381,7 +381,7 @@ fn contact_strength() -> f32 {
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| (0.0..=1.0).contains(v))
-            .unwrap_or(0.85)
+            .unwrap_or(0.55)
     })
 }
 
@@ -393,6 +393,21 @@ fn glow_strength() -> f32 {
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| (0.0..=2.0).contains(v))
             .unwrap_or(1.0)
+    })
+}
+
+fn reflection_strength() -> f32 {
+    static VALUE: OnceLock<f32> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        // Never layer two opaque reflection paths on the same surface.
+        if std::env::var("LARP_SSR").is_ok_and(|v| v.trim() == "1") {
+            return 0.0;
+        }
+        std::env::var("LARP_AMBIENT_REFLECTION")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| (0.0..=1.0).contains(v))
+            .unwrap_or(0.65)
     })
 }
 
@@ -862,9 +877,10 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: 
     let bent_read = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R10G10B10A2_UNORM, ..read };
     let contact = if depth.is_some() { local * contact_strength() } else { 0.0 };
     let glow = local * glow_strength();
+    let reflection = if contact > 0.0 { local * reflection_strength() } else { 0.0 };
     let constants = [
         fill.to_bits(), width, height, power.to_bits(), ceiling.to_bits(), reference.to_bits(),
-        local.to_bits(), contact.to_bits(), glow.to_bits(), room.to_bits(),
+        local.to_bits(), contact.to_bits(), glow.to_bits(), room.to_bits(), reflection.to_bits(),
     ];
     // The title's pass wrote the scene's colour as unordered access: its
     // writes before ours, ours before what follows.
@@ -922,6 +938,11 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: 
     if contact > 0.0 {
         static FIRST_CONTACT: std::sync::Once = std::sync::Once::new();
         FIRST_CONTACT.call_once(|| tracing::info!(width, height, "ambient fill: depth contact shadows active (LARP_AMBIENT_CONTACT)"));
+    }
+    if reflection > 0.0 {
+        static FIRST_REFLECTION: std::sync::Once = std::sync::Once::new();
+        FIRST_REFLECTION.call_once(|| tracing::info!(width, height, reflection, glow,
+            "ambient fill: reflected highlights active (LARP_AMBIENT_REFLECTION)"));
     }
     list.keep(&albedo.texture);
     if let Some(b) = &bent {
@@ -1266,7 +1287,7 @@ RWByteAddressBuffer level : register(u1);
 cbuffer C : register(b0) {
     float factor; uint width; uint height; float power;
     float low; float reference; float localWeight; float contactWeight;
-    float glow; float roomMode;
+    float glow; float roomMode; float reflection;
 };
 // Reversed device depth is affine over a flat surface. Opposite slopes
 // cancel even on an inclined floor. Ignore sky and distant silhouettes.
@@ -1304,7 +1325,8 @@ float contacts(int2 p) {
         a += horizonPair(p, int2(d, d), z, t) + horizonPair(p, int2(d, -d), z, t);
         sum += a * (ring == 0 ? 0.15 : (ring == 1 ? 0.11 : 0.075));
     }
-    return raw > 0.00001 && raw <= 1.0 ? 1.0 - contactWeight * saturate(1.6 * sum) : 1.0;
+    // Preserve a penumbra in tight creases instead of saturating to an ink line.
+    return raw > 0.00001 && raw <= 1.0 ? 1.0 - contactWeight * (1.0 - exp2(-2.3 * sum)) : 1.0;
 }
 // Trace a short fan toward the visible daylight. Reversed device depth
 // increases toward the eye. Fade distant silhouettes and the ray ends.
@@ -1315,7 +1337,8 @@ float castShadow(int2 p, float3 key) {
     float2 spread = float2(-dir.y, dir.x) * 0.16;
     float3 blocked = 0.0;
     float slope = key.z / (length(key.xy) * 0.75 * height);
-    [unroll] for (int i = 1; i <= 12; ++i) {
+    // The endpoint at t = 1 has zero weight for all three rays.
+    [unroll] for (int i = 1; i < 12; ++i) {
         float t = i / 12.0;
         float distancePx = max(1.0, height * (0.028 + 0.088 * t) * t);
         float ray = 1.0 + distancePx * slope;
@@ -1330,14 +1353,47 @@ float castShadow(int2 p, float3 key) {
     return raw > 0.00001 && raw <= 1.0 ? dot(blocked, float3(0.25, 0.50, 0.25)) : 0.0;
 }
 // Interpolate the blurred HDR highlights stored beyond the daylight grid.
-float glowAt(uint2 pixel) {
+float gridAt(float2 pixel, uint base) {
     float2 uv = (float2(pixel) + 0.5) / float2(width, height);
     float2 p = clamp(uv * float2(64, 36) - 0.5, 0.0, float2(63, 35));
     uint2 cell = min(uint2(p), uint2(62, 34));
     float2 f = p - cell;
-    uint addr = 256 + (cell.y * 64 + cell.x) * 4;
+    uint addr = base + (cell.y * 64 + cell.x) * 4;
     float2 row = lerp(asfloat(level.Load2(addr)), asfloat(level.Load2(addr + 256)), f.y);
     return lerp(row.x, row.y, f.x);
+}
+// Approximate the camera focal length as in surfaceNormal. Project a
+// reflected view ray into screen space. Reciprocal depth is linear along
+// that line. Only use the immutable metering snapshot, never a nearby UAV
+// pixel which another group could already have modified.
+float reflectedLight(int2 p, float3 n) {
+    float2 size = float2(width, height);
+    float focal = 0.75 * height;
+    float2 xy = (float2(p) + 0.5 - 0.5 * size) / focal;
+    float3 view = normalize(float3(xy, -1.0));
+    float cosine = saturate(-dot(view, n));
+    float3 ray = reflect(view, n);
+    float2 direction = ray.xy + xy * ray.z;
+    float z = depth[p];
+    float visibility = 0.0;
+    float2 hit = float2(p);
+    int steps = z > 0.00001 && z <= 1.0 && cosine > 0.02 ? 12 : 0;
+    [loop] for (int i = 1; i <= steps; ++i) {
+        float t = 0.025 * i + 0.004 * i * i;
+        float2 q = p + direction * (focal * t);
+        float expected = z * (1.0 + ray.z * t);
+        if (any(q < 0.0) || any(q >= size - 1.0) || expected < 0.00001) break;
+        float delta = depth[int2(q + 0.5)] / expected - 1.0;
+        if (delta > 0.002) {
+            float2 edge = min(q, size - q) / size;
+            visibility = saturate(18.0 * min(edge.x, edge.y)) *
+                         (1.0 - smoothstep(0.09, 0.32, delta)) * (1.0 - t * t);
+            hit = q;
+            break;
+        }
+    }
+    float grazing = 1.0 - cosine;
+    return gridAt(hit, 256 + 64 * 36 * 4) * visibility * (0.065 + 0.26 * grazing * grazing);
 }
 // The metering dispatch leaves four rows of eight floats after the fill.
 float windowLight(uint2 pixel) {
@@ -1384,32 +1440,44 @@ void main(uint3 id : SV_DispatchThreadID)
             } else {
                 // A bounded floor in scene units. Do not couple the -8 EV
                 // daylight preset's much stronger fill to normal auto exposure.
-                float target = 0.12 + 0.10 * windowLight(id.xy);
+                float target = 0.05 + 0.08 * windowLight(id.xy);
                 fill = lerp(fill, max(fill, target), weight);
                 ao = lerp(ao, max(ao, 0.55), weight);
             }
         }
     }
-    float into = saturate(1.0 - lit / (2.0 * fill));
+    // Let the original lighting retain its gradients. A dark material needs
+    // much less incident light than a white wall to leave the fill regime.
+    float reflectance = dot(a * a, float3(0.2126, 0.7152, 0.0722));
+    float original = saturate(1.0 - lit / (2.0 * fill));
+    float response = exp2(-max(lit, 0.0) / (fill * (0.10 + reflectance)));
+    float into = original * lerp(1.0, response, localWeight);
     float3 bounce = a * a * (fill * ao * into);
+    float specular = 0.0;
     if (localWeight > 0.0) {
         // A broad skylight lobe and a warmer, weaker return from below.
         // Use the bent vector directly so the key softens in creases.
         float facing = clamp(dot(cone, float3(-0.46, 0.32, 0.83)), -1.0, 1.0);
         if (geometric > 0.0) {
             float3 n = surfaceNormal(int2(id.xy));
+            if (reflection > 0.0 && -n.y > 0.65 && into > 0.0 && reflectance > 0.005) {
+                specular = reflection * smoothstep(0.65, 0.95, -n.y) * reflectedLight(int2(id.xy), n);
+            }
             float3 key = normalize(float3(asfloat(level.Load(132)), -0.82, 0.24));
             float incidence = dot(n, key);
             facing = lerp(facing, incidence - 0.32, geometric);
             if (into > 0.0 && incidence > 0.0) {
                 float shadow = castShadow(int2(id.xy), key);
-                bounce *= 1.0 - contactWeight * shadow * saturate(1.65 * incidence) * 0.78;
+                bounce *= 1.0 - contactWeight * shadow * smoothstep(0.0, 0.75, incidence);
             }
         }
         float open = saturate(0.5 + 0.5 * facing);
         float3 tint = lerp(float3(1.11, 0.96, 0.83), float3(0.99, 1.01, 1.06), open);
         float light = windowLight(id.xy);
-        float shape = (0.44 + 0.88 * open) * (0.53 + 1.02 * light);
+        float shape = (0.54 + 0.68 * open) * (0.46 + 1.18 * light);
+        // Recover diffuse detail in enclosed views without boosting glass,
+        // bloom or the original light. The meter fades this out near openings.
+        shape *= 1.0 + 1.35 * asfloat(level.Load(140));
         shape *= 0.72 + 0.28 * ao;
         bounce *= lerp(1.0, tint * shape, localWeight);
         // Compress HDR peaks after metering so windows still drive the halo.
@@ -1418,11 +1486,12 @@ void main(uint3 id : SV_DispatchThreadID)
     if (contactWeight > 0.0 && into > 0.0) {
         float visibility = contacts(int2(id.xy));
         bounce *= visibility;
-        c.rgb *= lerp(1.0, visibility, 0.45 * into);
+        specular *= visibility;
     }
     c.rgb += bounce;
+    c.rgb += (0.72 + 0.28 * a) * (specular * fill * into);
     if (glow > 0.0)
-        c.rgb += float3(1.0, 0.91, 0.76) * (1.9 * glow * glowAt(id.xy) * into);
+        c.rgb += float3(1.0, 0.91, 0.76) * (glow * gridAt(id.xy, 256) * into);
     if (marker > 0.0)
         c.rgb = lerp(c.rgb, float3(0.0, 0.5, 0.0), marker);
     scene[id.xy] = c;
@@ -1440,11 +1509,12 @@ RWByteAddressBuffer level : register(u1);
 cbuffer C : register(b0) {
     float factor; uint width; uint height; float power;
     float low; float reference; float localWeight; float contactWeight;
-    float glow; float roomMode;
+    float glow; float roomMode; float reflection;
 };
 // 9 KiB of shared storage. The original HDR image is still immutable
 // here. Finish filtering before the next dispatch writes any shadows.
 groupshared float highlights[2304];
+groupshared float horizontal[2304];
 float brightTap(float2 p) {
     uint2 q = min(uint2(p * float2(width, height) / float2(64, 36)), uint2(width - 1, height - 1));
     float y = dot(scene[q].rgb, float3(0.2126, 0.7152, 0.0722));
@@ -1468,24 +1538,36 @@ groupshared float2 enclosure[256];
 void main(uint3 t : SV_GroupThreadID)
 {
     uint i = t.y * 16 + t.x;
-    if (glow > 0.0) {
+    if (glow > 0.0 || reflection > 0.0) {
         [loop] for (uint j = i; j < 2304; j += 256) {
             float2 p = float2(j % 64, j / 64);
             highlights[j] = 0.25 * (brightTap(p + float2(0.25, 0.25)) + brightTap(p + float2(0.75, 0.25))
                 + brightTap(p + float2(0.25, 0.75)) + brightTap(p + float2(0.75, 0.75)));
+            if (reflection > 0.0) level.Store(256 + (64 * 36 + j) * 4, asuint(highlights[j]));
+        }
+    }
+    if (glow > 0.0) {
+        GroupMemoryBarrierWithGroupSync();
+        // The triangular 5x5 kernel is separable. Keep the original samples
+        // for the lens streak and share the intermediate rows within the group.
+        [loop] for (uint k = i; k < 2304; k += 256) {
+            int2 p = int2(k % 64, k / 64);
+            float row = 0.0;
+            [unroll] for (int u = -2; u <= 2; ++u)
+                row += highlight(p + int2(u, 0)) * (3 - abs(u));
+            horizontal[k] = row;
         }
         GroupMemoryBarrierWithGroupSync();
         [loop] for (uint k0 = i; k0 < 2304; k0 += 256) {
             int2 p = int2(k0 % 64, k0 / 64);
             float halo = 0.0;
             [unroll] for (int v = -2; v <= 2; ++v)
-                [unroll] for (int u = -2; u <= 2; ++u)
-                    halo += highlight(p + int2(u, v)) * ((3 - abs(u)) * (3 - abs(v)));
+                halo += horizontal[clamp(p.y + v, 0, 35) * 64 + p.x] * (3 - abs(v));
             // A short horizontal streak for the hottest sources only.
             float streak = 0.0;
             [unroll] for (int k1 = 1; k1 <= 6; ++k1) {
                 float2 pair = float2(highlight(p + int2(k1, 0)), highlight(p - int2(k1, 0)));
-                streak += dot(saturate((pair - 0.55) * 2.22), float2(1, 1)) * (7 - k1);
+                streak += dot(smoothstep(0.36, 0.94, pair), float2(1, 1)) * (7 - k1);
             }
             level.Store(256 + k0 * 4, asuint(halo * (0.105 / 81.0) + streak * (0.043 / 42.0)));
         }
@@ -1547,13 +1629,18 @@ void main(uint3 t : SV_GroupThreadID)
         if (i == 0) {
             float moment = -0.34;
             float mass = 0.75;
+            float strongest = 0.0;
             [unroll] for (uint j = 0; j < 24; ++j) {
+                strongest = max(strongest, field[j]);
                 float w = max(field[j] - 0.25, 0.0);
                 w *= w * (1.0 - 0.25 * (j / 8));
                 moment += w * ((float(j % 8) - 3.5) / 3.5);
                 mass += w;
             }
             level.Store(132, asuint(clamp(1.45 * moment / mass, -0.9, 0.9)));
+            // Byte 136 belongs to room mode. A bright tile in the upper
+            // three rows is enough to preserve the normal doorway exposure.
+            level.Store(140, asuint(1.0 - smoothstep(0.12, 0.64, strongest)));
         }
         if (i < 32) {
             uint left = i % 8 == 0 ? i : i - 1;
@@ -1751,7 +1838,7 @@ impl Pass {
         let srvs = D3D12_DESCRIPTOR_RANGE { NumDescriptors: 3, ..range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0) };
         let ranges = [srvs, range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3)];
         let params = [
-            crate::host::root_param_constants(0, 10),
+            crate::host::root_param_constants(0, 11),
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
@@ -1801,14 +1888,14 @@ impl Pass {
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: average_code.as_ptr().cast(), BytecodeLength: average_code.len() },
                 ..Default::default()
             })?;
-            // First 256 bytes for the fill and daylight grid, then 64x36 floats.
+            // Meter, then 64x36 floats each for bloom and reflection sources.
             let mut level: Option<ID3D12Resource> = None;
             device.CreateCommittedResource(
                 &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
                 D3D12_HEAP_FLAG_NONE,
                 &D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                    Width: 256 + 64 * 36 * 4,
+                    Width: 256 + 2 * 64 * 36 * 4,
                     Height: 1,
                     DepthOrArraySize: 1,
                     MipLevels: 1,
@@ -1963,10 +2050,10 @@ mod tests {
         for ev in [3.0, 1.0, 0.0, -2.0] {
             assert_eq!(daylight_levels(ev), (0.01875, 2.0));
         }
-        assert_eq!(daylight_levels(-6.0).0, 0.23);
-        assert_eq!(daylight_levels(-7.0).0, 0.46);
-        assert_eq!(daylight_levels(-8.0), (0.92, 1.75));
-        assert_eq!(daylight_levels(-12.0), (0.92, 1.75));
+        assert_eq!(daylight_levels(-6.0).0, 0.11);
+        assert_eq!(daylight_levels(-7.0).0, 0.22);
+        assert_eq!(daylight_levels(-8.0), (0.44, 1.75));
+        assert_eq!(daylight_levels(-12.0), (0.44, 1.75));
     }
 
     #[test]

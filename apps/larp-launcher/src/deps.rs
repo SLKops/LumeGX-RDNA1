@@ -74,6 +74,8 @@ pub enum Set {
     Dlss,
     Xess,
     Helixsr,
+    /// HelixSR's optional Preset K (NVIDIA's DLSS 4 transformer network), built into `bin\helixsr\k`.
+    PresetK,
 }
 
 fn has_sha(path: &Path, sha: &str) -> bool {
@@ -112,11 +114,14 @@ pub fn install(bin: &Path, set: Set, progress: &Progress) -> Result<Vec<String>>
     if set == Set::Helixsr {
         return install_helixsr(bin, &say);
     }
+    if set == Set::PresetK {
+        return install_preset_k(bin, &say);
+    }
     let mut done = Vec::new();
     let temp = std::env::temp_dir().join("larp-deps");
     std::fs::create_dir_all(&temp)?;
     match set {
-        Set::Helixsr => unreachable!("installed above"),
+        Set::Helixsr | Set::PresetK => unreachable!("installed above"),
         Set::Agility => {
             let dir = bin.join("D3D12");
             std::fs::create_dir_all(&dir)?;
@@ -224,7 +229,16 @@ fn install_helixsr(bin: &Path, say: &dyn Fn(String)) -> Result<Vec<String>> {
     result
 }
 
-fn build_helixsr(bin: &Path, work: &Path, data: &Path, say: &dyn Fn(String)) -> Result<Vec<String>> {
+/// The unpacked HelixSR release with what its setup needs on this PC: Python with numpy and DXC in
+/// `data`. The release folder, Python's path, the setup script and the folder it builds into.
+struct Prepared {
+    release: PathBuf,
+    python: PathBuf,
+    script: PathBuf,
+    out: PathBuf,
+}
+
+fn prepare_helixsr(work: &Path, data: &Path, say: &dyn Fn(String)) -> Result<Prepared> {
     let zip = work.join("HelixSR-3.4.1.zip");
     save_checked(HELIXSR_URL, &zip, HELIXSR_SHA, say)?;
     say("HelixSR: unpacking".to_owned());
@@ -263,6 +277,11 @@ fn build_helixsr(bin: &Path, work: &Path, data: &Path, say: &dyn Fn(String)) -> 
     let python = python_dir.join("python.exe");
     let script = release.join("setup").join("helixsr_setup.py");
     let out = release.join("HelixSR");
+    Ok(Prepared { release, python, script, out })
+}
+
+fn build_helixsr(bin: &Path, work: &Path, data: &Path, say: &dyn Fn(String)) -> Result<Vec<String>> {
+    let Prepared { release, python, script, out } = prepare_helixsr(work, data, say)?;
     let log = bin.join("helixsr-setup.log");
     say("HelixSR: building DLSS's network on this PC (10 to 20 minutes)".to_owned());
     let code = run_logged(&python, &script, &helixsr_args(&out, data), &release, &log, say)?;
@@ -291,6 +310,75 @@ fn build_helixsr(bin: &Path, work: &Path, data: &Path, say: &dyn Fn(String)) -> 
     std::fs::rename(&new, &dir)?;
     let _ = std::fs::rename(&log, dir.join("setup.log"));
     Ok(vec![format!("HelixSR 3.4.1: DLSS's network built on this PC and put in {} (its release's SHA-256 checked)", dir.display())])
+}
+
+/// HelixSR's Preset K into `bin\helixsr\k`, beside the network already there: the release fetched
+/// again (the build needs its setup folder), its setup run with `--fg-only --preset-k`, which builds
+/// Preset K alone from NVIDIA's DLL (fetched, used once, deleted). The tested build is checked by the
+/// setup itself (its weights' SHA-256); `--status` has to say `k=1`. Whole or not at all.
+fn install_preset_k(bin: &Path, say: &dyn Fn(String)) -> Result<Vec<String>> {
+    let dir = bin.join("helixsr");
+    let k = dir.join("k");
+    if preset_k_built(&k) {
+        return Ok(vec![format!("Preset K: already in {}", k.display())]);
+    }
+    if !dir.join("helixsr.dll").is_file() {
+        bail!("HelixSR's DLSS is not in {} yet: get it first, then Preset K", dir.display());
+    }
+    let work = bin.join("helixsr-build");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work)?;
+    let data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).context("LOCALAPPDATA is not set")?.join("HelixSR");
+    let result = build_preset_k(bin, &work, &data, say);
+    let _ = std::fs::remove_dir_all(&work);
+    result
+}
+
+fn preset_k_built(k: &Path) -> bool {
+    ["helixsr.dll", "helixsr_modelk_kernels.pak", "helixsr_modelk_weights.bin"].iter().all(|n| k.join(n).metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
+}
+
+fn build_preset_k(bin: &Path, work: &Path, data: &Path, say: &dyn Fn(String)) -> Result<Vec<String>> {
+    let Prepared { release, python, script, out } = prepare_helixsr(work, data, say)?;
+    let log = bin.join("helixsr-presetk.log");
+    say("HelixSR: building Preset K on this PC (many minutes)".to_owned());
+    let code = run_logged(&python, &script, &preset_k_args(&out, data), &release, &log, say)?;
+    if code != 0 {
+        bail!("HelixSR's Preset K build failed (exit {code}); its output is in {}", log.display());
+    }
+    let status = std::process::Command::new(&python)
+        .arg(&script)
+        .arg(&out)
+        .arg("--status")
+        .current_dir(&release)
+        .stdin(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .context("asking HelixSR's setup what it built")?;
+    if !String::from_utf8_lossy(&status.stdout).split_whitespace().any(|w| w == "k=1") || !preset_k_built(&out.join("k")) {
+        bail!("Preset K was not built; its setup's output is in {}", log.display());
+    }
+    let k = bin.join("helixsr").join("k");
+    let new = bin.join("helixsr").join("k.new");
+    let _ = std::fs::remove_dir_all(&new);
+    copy_tree(&out.join("k"), &new)?;
+    // A user's settings in an earlier k folder stay.
+    let ini = k.join("helixsr.ini");
+    if ini.is_file() {
+        let _ = std::fs::copy(&ini, new.join("helixsr.ini"));
+    }
+    let _ = std::fs::remove_dir_all(&k);
+    std::fs::rename(&new, &k)?;
+    let _ = std::fs::rename(&log, k.join("setup.log"));
+    Ok(vec![format!("HelixSR Preset K built on this PC and put in {}", k.display())])
+}
+
+/// Preset K alone: the network is in place already (`--fg-only`), nothing else is built again.
+fn preset_k_args(out: &Path, data: &Path) -> Vec<std::ffi::OsString> {
+    let mut a = helixsr_args(out, data);
+    a.push("--fg-only".into());
+    a.push("--preset-k".into());
+    a
 }
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -414,6 +502,37 @@ mod tests {
         }
         // Nothing that names a game: its game installer is not run.
         assert!(!a.iter().any(|x| x == "--folder"));
+    }
+
+    #[test]
+    fn preset_k_builds_alone_from_the_network_already_there() {
+        let a = preset_k_args(Path::new("R\\HelixSR"), Path::new("D\\HelixSR"));
+        let a: Vec<String> = a.iter().map(|s| s.to_string_lossy().into_owned()).collect();
+        for flag in ["--fg-only", "--preset-k", "--no-fg", "--no-hlx", "--yes"] {
+            assert!(a.iter().any(|x| x == flag), "{flag}");
+        }
+    }
+
+    #[test]
+    fn preset_k_in_place_is_kept_and_nothing_is_fetched() {
+        let d = scratch("kbuilt");
+        let k = d.join("helixsr").join("k");
+        std::fs::create_dir_all(&k).unwrap();
+        for n in ["helixsr.dll", "helixsr_modelk_kernels.pak", "helixsr_modelk_weights.bin"] {
+            std::fs::write(k.join(n), b"x").unwrap();
+        }
+        let lines = install_preset_k(&d, &|_| {}).unwrap();
+        assert!(lines[0].starts_with("Preset K: already in"));
+        assert!(!d.join("helixsr-build").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn preset_k_needs_helixsr_first() {
+        let d = scratch("knohx");
+        assert!(install_preset_k(&d, &|_| {}).is_err());
+        assert!(!d.join("helixsr-build").exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

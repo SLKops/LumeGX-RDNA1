@@ -62,6 +62,7 @@ names! { Step, STEP_NAMES, NS,
     F_AFTER = "flush: after_compute barrier",
     G_TOPO = "flush: IASetPrimitiveTopology",
     G_SIG = "flush draw, per item: batch_signature (mutex, search)",
+    G_SCAN = "flush draw: check consecutive indirect draws (measurement only)",
     G_ROOT = "flush draw, per item: SetGraphicsRootSignature (when it changed)",
     G_RA_SRV = "flush draw, per item: replay SetGraphicsRootShaderResourceView",
     G_RA_CBV = "flush draw, per item: replay SetGraphicsRootConstantBufferView",
@@ -82,8 +83,14 @@ names! { Ctr, CTR_NAMES, NC,
     HAD_VEC = "Vec<Had> clones (an allocation each when not empty)",
     HAD_ELEMS = "Had elements cloned",
     HAD_KNOWN = "Had elements cloned with a known argument (kind != 0)",
-    HAD_WORDS = "Had elements with constants (a Vec<u32> allocation each)",
+    HAD_WORDS = "Had elements with words copied (a Vec<u32> allocation each)",
     HAD_BYTES = "bytes cloned (elements and constants)",
+    SRC_UNKNOWN = "source word vectors in unknown arguments",
+    SRC_UNKNOWN_BYTES = "source word bytes in unknown arguments",
+    SRC_VIEWS = "source word vectors in views or tables",
+    SRC_VIEW_BYTES = "source word bytes in views or tables",
+    SRC_CONSTANTS = "source word vectors in active constants",
+    SRC_CONSTANT_BYTES = "source word bytes in active constants",
     COM_CLONES = "COM clones in the item (AddRef, and a Release at its drop)",
     KEEP_BIND = "list.keep calls inside the bind",
     KEEP_BIND_DUP = "  of those, the object was in the set already",
@@ -108,6 +115,19 @@ names! { Ctr, CTR_NAMES, NC,
     SIG_SAME_G = "flush draw: command signature same as the previous item's",
     PSO_SAME_C = "flush compute: pipeline same as the previous item's",
     PSO_SAME_G = "flush draw: pipeline same as the previous item's",
+    GROUP_SAVED = "draw groups: potential ExecuteIndirect calls saved",
+    GROUP_SINGLE = "draw groups: 1 record",
+    GROUP_PAIR = "draw groups: 2 records",
+    GROUP_SMALL = "draw groups: 3-4 records",
+    GROUP_LONG = "draw groups: 5 or more records",
+    GROUP_END = "draw groups: end of batch",
+    GROUP_NOTE = "draw groups: individual diagnostic note",
+    GROUP_HOLE = "draw groups: no following draw or clamp",
+    GROUP_ROOT = "draw groups: root or command signature changed",
+    GROUP_PSO = "draw groups: pipeline changed",
+    GROUP_SLOT = "draw groups: nonconsecutive offsets or buffer changed",
+    GROUP_LIMIT = "draw groups: alignment or capacity",
+    GROUP_ARGS = "draw groups: different root arguments",
     BASE_SAME = "flush compute: group base (param, dword) same as the previous item's",
     CL_ITEMS = "clamp passes (one a flushed item)",
     CL_BUDGET_SAME = "clamp: budget address same as the pass before's",
@@ -370,6 +390,19 @@ pub(crate) fn add(c: Ctr, n: u64) {
     TLS.with(|t| t.borrow_mut().acc.n[c as usize] += n);
 }
 
+/// With step timing on, only measure spans. Keep all original calls.
+pub(crate) fn draw_span(count: u32, stop: Ctr) {
+    let size = match count {
+        1 => Ctr::GROUP_SINGLE,
+        2 => Ctr::GROUP_PAIR,
+        3..=4 => Ctr::GROUP_SMALL,
+        _ => Ctr::GROUP_LONG,
+    };
+    add(size, 1);
+    add(stop, 1);
+    add(Ctr::GROUP_SAVED, u64::from(count - 1));
+}
+
 /// Sets the phase of the defer: 0 the bind and what precedes it, 1 `defer_mesh`'s own keeps.
 pub(crate) fn phase(p: u8) {
     if on() {
@@ -503,7 +536,16 @@ pub(crate) fn report(frames: f64) {
     let per = |n: u64| n as f64 / frames;
     let sum = |r: std::ops::Range<usize>| -> u64 { r.map(|i| acc.t[i]).sum() };
     let defer = sum(Step::D_CHECKS as usize..Step::F_PRE as usize);
-    let flush = sum(Step::F_PRE as usize..NS);
+    let scan = acc.t[Step::G_SCAN as usize];
+    let flush = sum(Step::F_PRE as usize..NS) - scan;
+    let draws = acc.c[Step::G_EXEC as usize];
+    if draws != 0 {
+        let saved = acc.n[Ctr::GROUP_SAVED as usize];
+        tracing::info!(
+            "mesh draw grouping sample: {:.2} calls/frame, {:.2} candidates/frame, scan {:.3} ms/frame, ExecuteIndirect {:.3} ms/frame",
+            per(draws), per(saved), ms(scan), ms(acc.t[Step::G_EXEC as usize])
+        );
+    }
     tracing::info!(
         "mesh steps (LARP_MESH_STEPS): {:.0} items deferred a frame, {:.1} flushes a frame, defer {:.3} ms a frame, flush {:.3} ms a frame, both {:.3} ms a frame; timer: {:.2} ns an rdtsc",
         per(acc.n[Ctr::DEFERS as usize]),

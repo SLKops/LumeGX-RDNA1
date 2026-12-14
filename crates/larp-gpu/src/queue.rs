@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
+use crate::timeline::links;
 
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
@@ -228,11 +229,12 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// (`crate::list::detach_parts`): the waits of a part, then its host
 /// lists. [`release_held`] runs the queue's line as far as the values are
 /// there, now and whenever a submission has run.
-fn submit_cut(this: This, lists: &[This]) {
+fn submit_cut(this: This, lists: &[This], call: u64) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let first = if lock(&queue(this).held).is_empty() {
+    let waiting = !lock(&queue(this).held).is_empty();
+    let first = if !waiting {
         lists
             .iter()
             .position(|&l| crate::list::cut_list(l))
@@ -240,6 +242,9 @@ fn submit_cut(this: This, lists: &[This]) {
     } else {
         0
     };
+    if call != 0 {
+        link_parts(call, lists, first, waiting);
+    }
     #[cfg(feature = "diagnostics")]
     crate::capture::op(this as usize, || {
         let named: Vec<String> = lists
@@ -680,6 +685,18 @@ extern "system" fn release(this: This) -> u32 {
     count
 }
 
+// Before detach replaces the title's host lists. The host IDs survive held queues and cuts.
+fn link_parts(call: u64, lists: &[This], first: usize, waiting: bool) {
+    for (index, &list) in lists.iter().enumerate() {
+        let reason = if index < first { 0 } else if waiting { 1 } else { 2 };
+        for (part, host) in crate::list::host_lists_of(list).into_iter().enumerate() {
+            links::record(|| links::Row {
+                event: "part", call, list: host.id(), data: [index as u64, part as u64, reason, 0], ..Default::default()
+            });
+        }
+    }
+}
+
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
@@ -693,6 +710,21 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         larp_tracy::title_thread_name("title: submits");
         crate::threadpol::tag(crate::threadpol::Role::Submit);
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+        if crate::submitgap::on() {
+            let at = crate::timeline::now();
+            for &list in lists {
+                crate::list::delivery_marks(list, |s| s.execute(at));
+            }
+        }
+        let call = if links::on() {
+            static CALLS: AtomicU64 = AtomicU64::new(1);
+            let call = CALLS.fetch_add(1, Ordering::Relaxed);
+            links::record(|| links::Row {
+                event: "execute", call, queue: if this.is_null() { u32::MAX } else { queue(this).kind },
+                data: [u64::from(count), 0, 0, 0], ..Default::default()
+            });
+            call
+        } else { 0 };
         #[cfg(feature = "diagnostics")]
         crate::passes::submitted(
             this as usize,
@@ -700,8 +732,11 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             lists.iter().flat_map(|&l| crate::list::host_parts(l)),
         );
         if !this.is_null() {
-            submit_cut(this, lists);
+            submit_cut(this, lists, call);
             return;
+        }
+        if call != 0 {
+            link_parts(call, lists, lists.len(), false);
         }
         let kept = hold(this, || {
             let (taken, order) = crate::list::detach(lists);

@@ -135,7 +135,24 @@ impl Settings {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        std::fs::write(path, self.text())
+        // Keep future upstream options on disk without evaluating them in Vista.
+        let mut output = self.text();
+        match std::fs::read_to_string(path) {
+            Ok(raw) => {
+                for line in raw.lines() {
+                    let Some((key,_)) = line.trim_start_matches('\u{feff}').split_once('=') else {continue};
+                    let key = key.trim();
+                    if !key.is_empty() && key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                        && !DEFAULTS.iter().any(|(known,_)| *known == key) {
+                        output.push_str(line);
+                        output.push_str("\r\n");
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        std::fs::write(path, output)
     }
 
     /// The choices back to their defaults, but the game folder (`game_dir`) and what
@@ -177,4 +194,24 @@ mod tests {
         assert_eq!(s.get("ui_language"), "pt");
         assert_eq!(s.get("game_dir"), "C:\\g");
     }
+}
+
+
+#[test]
+fn existing_install_keeps_unknown_upstream_options_and_custom_quality() {
+    let path=std::env::temp_dir().join(format!("vista-settings-{}-{}.ini",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::write(&path,"resolution = 2560x1440\nupscaler = fsr quality\ntexture_detail = full\nfuture_2 = custom\nmesh_defer = off\n").unwrap();
+    let mut s=crate::play::load_settings(&path,None);
+    assert_eq!(s.get("future_2"),"");
+    assert_eq!(s.get("upscaler"),"fsr quality");
+    assert_eq!(s.get("texture_detail"),"full");
+    assert!(!s.on("mesh_defer"));
+    s.apply_16gb(false);
+    assert_eq!(s.get("resolution"),"2560x1440");
+    s.save(&path).unwrap();
+    s.save(&path).unwrap();
+    let text=std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.matches("future_2 = custom").count(),1);
+    assert_eq!(text.matches("mesh_defer = on").count(),1);
+    std::fs::remove_file(path).unwrap();
 }

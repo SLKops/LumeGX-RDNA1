@@ -395,6 +395,7 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     };
     let bin = &layer.bin;
     set(&mut e, "LARP_GAME_DIR", s.get("game_dir").trim().to_owned());
+    set(&mut e, "LARP_SKIP_INTRO", if s.on("skip_intro") { "1" } else { "0" }.into());
     set(&mut e, "LARP_DATA_DIR", layer.home.join("data").display().to_string());
     set(&mut e, "LARP_CACHE_DIR", layer.home.join("cache").display().to_string());
     if let Some(r) = &layer.replace {
@@ -514,7 +515,7 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         let Some((name, value)) = piece.split_once('=') else { continue };
         let name = name.trim();
         let ok = name.len() > 5
-            && name[..5].eq_ignore_ascii_case("LARP_")
+            && name.as_bytes()[..5].eq_ignore_ascii_case(b"LARP_")
             && name[5..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
         if ok {
             set(&mut e, &name.to_ascii_uppercase(), value.trim().to_owned());
@@ -573,7 +574,7 @@ pub fn share(layer: &Layer, game_dir: &str, file: &Path, export: bool, lang: &st
     // The files PLAY's run uses.
     cmd.env("LARP_DATA_DIR", &data).env("LARP_CONTROLS_INI", controls_ini(layer));
     let out = cmd.output().map_err(|e| Some(format!("{}: {e}", layer.exe.display())))?;
-    let last = |bytes: &[u8]| String::from_utf8_lossy(bytes).lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or_default().to_owned();
+    let last = |bytes: &[u8]| String::from_utf8_lossy(bytes).lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default().to_owned();
     if out.status.success() {
         Ok(last(&out.stdout))
     } else {
@@ -859,6 +860,31 @@ mod tests {
         assert_eq!(storage_workers(4), None);
         assert_eq!(storage_workers(12), None);
         assert_eq!(storage_workers(0), None);
+    }
+
+    #[test]
+    fn intro_defaults_off_and_respects_user_overrides() {
+        let dir = scratch("skip-intro");
+        let layer = layer_in(&dir, false, false);
+        let mut s = Settings::default();
+        assert!(!s.on("skip_intro"));
+        for files_written in [false, true] {
+            for (setting, extra, expected) in [
+                ("off", "", "0"), ("on", "", "1"),
+                ("on", "LARP_SKIP_INTRO=0", "0"),
+                ("off", "LARP_SKIP_INTRO=1", "1"),
+                ("on", "ABCDé=0; LARP_SKIP_INTRO=0", "0"),
+            ] {
+                s.set("skip_intro", setting);
+                s.set("extra", extra);
+                let env = environment(&s, &layer, files_written, "20261214-000000");
+                let values: Vec<_> = env.iter().filter(|(k, _)| k == "LARP_SKIP_INTRO").map(|(_, v)| v.as_str()).collect();
+                assert_eq!(values, vec![expected]);
+            }
+        }
+        s.save(&dir.join("launcher.ini")).unwrap();
+        assert!(Settings::load(&dir.join("launcher.ini")).on("skip_intro"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

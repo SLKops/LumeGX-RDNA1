@@ -3613,10 +3613,33 @@ pub(crate) struct Drained {
     pub(crate) mirrors: Vec<u64>,
 }
 
+type Batch = (Vec<Pending>, Vec<u64>, Vec<(u64, Arc<Hosted>)>);
+
+impl Queue {
+    fn drain_events(&mut self) -> Option<Batch> {
+        if self.uploads.is_empty() && self.mirrors.is_empty() && self.unbind.is_empty() {
+            return None;
+        }
+        self.bytes = 0;
+        Some((std::mem::take(&mut self.uploads), std::mem::take(&mut self.mirrors), std::mem::take(&mut self.unbind)))
+    }
+
+    fn scan_events(&mut self, fast: bool) -> Result<Option<Batch>, Vec<Arc<Late>>> {
+        let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
+        let work: Vec<Arc<Late>> = self.uploads.iter().filter(unread).map(|p| p.late.clone()).collect();
+        // Read and Dropped cannot return to Waiting. With QUEUE held no new
+        // uploads can appear, so a ready queue needs no second acquisition.
+        if fast && work.is_empty() { Ok(self.drain_events()) } else { Err(work) }
+    }
+}
+
+#[cfg(test)]
+mod drain_tests;
+
 /// What waits for the submission about to start (`Host::texture_send`):
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now. None if nothing waits.
-pub(crate) fn take() -> Option<Drained> {
+pub(crate) fn take(fast: bool) -> Option<Drained> {
     let _zone = larp_tracy::zone!("texture events: take for a submission");
     #[cfg(feature = "diagnostics")]
     {
@@ -3634,10 +3657,10 @@ pub(crate) fn take() -> Option<Drained> {
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
     let (pending, mirrors, unbind) = loop {
-        let unread: Vec<Arc<Late>> = with_queue(|q| {
-            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
-        });
+        let unread = match with_queue(|q| q.scan_events(fast)) {
+            Ok(ready) => break ready?,
+            Err(work) => work,
+        };
         for late in &unread {
             read_late(late, true);
         }
@@ -3645,11 +3668,7 @@ pub(crate) fn take() -> Option<Drained> {
             if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
                 return None;
             }
-            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
-                return Some(None);
-            }
-            q.bytes = 0;
-            Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
+            Some(q.drain_events())
         });
         match taken {
             Some(taken) => break taken?,

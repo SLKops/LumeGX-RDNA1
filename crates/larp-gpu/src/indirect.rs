@@ -46,6 +46,21 @@ use crate::host::{HostList, host};
 // methods, `[allow_uav_condition]`, and embedded `[RootSignature(...)]`.
 // Root SRVs/UAVs take structured word buffers identically.
 const SOURCE: &str = r#"
+#ifdef PACKED_MESH
+// Root constants require static indices. Each lane has its own offsets and shape.
+cbuffer Pack : register(b0) {
+    uint ring_lo, ring_hi, ring_bytes, records;
+    uint4 p0, p1, p2, p3, p4, p5, p6, p7;
+};
+#elif defined(SINGLE_MESH)
+// Same offsets as Record. Only a reset or one batched mesh record.
+cbuffer SingleRecord : register(b0) {
+    uint unused_kind, unused_stride, unused_records, args_offset;
+    uint flags, count_offset, per_part, corners;
+    uint unused_parts, rb, ring_lo, ring_hi;
+    uint ring_bytes, spare;
+};
+#else
 cbuffer Record : register(b0) {
     uint kind;
     uint stride;
@@ -77,6 +92,7 @@ cbuffer Record : register(b0) {
     uint ring_bytes;
     uint spare;
 };
+#endif
 StructuredBuffer<uint> src_args : register(t0);
 StructuredBuffer<uint> count_buf : register(t1);
 RWStructuredBuffer<uint> dst_args : register(u0);
@@ -99,12 +115,29 @@ RWStructuredBuffer<uint> alloc : register(u2);
 // compare and swap per record, 64 threads racing for one word, cost a
 // round for each record, and in memory the CPU maps (where the
 // budget was) every atomic crosses the bus on a card of its own.
+#ifndef SINGLE_MESH
 groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
+#endif
+#ifdef SINGLE_MESH
+[numthreads(1, 1, 1)]
+#elif defined(PACKED_MESH)
+[numthreads(8, 1, 1)]
+#else
 [numthreads(64, 1, 1)]
+#endif
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+#ifdef PACKED_MESH
+    uint4 item = gi < 4u ? (gi < 2u ? (gi == 0u ? p0 : p1) : (gi == 2u ? p2 : p3))
+                         : (gi < 6u ? (gi == 4u ? p4 : p5) : (gi == 6u ? p6 : p7));
+    uint kind = 10u, stride = 0u, args_offset = item.x, has_count = 80u, count_offset = 0u;
+    uint per_part = item.z & 65535u, corners = item.z >> 16u, parts = 1u, rb = item.w;
+#elif defined(SINGLE_MESH)
+    uint kind = 10u, stride = 0u, records = 1u, parts = 1u;
+    uint has_count = 80u | (flags & 129u);
+#endif
     if ((has_count & 128u) != 0) {
         if (id.x == 0) {
             alloc[0] = 0u;
@@ -137,6 +170,13 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     // Threads past the records take part in the group's charge (cost 0)
     // and store nothing.
     bool active = id.x < eff_count;
+#ifdef PACKED_MESH
+    // Each original call has its own count (zero disables just this lane).
+    uint ci = item.y == 0xffffffffu ? 0u : (item.y >> 2u);
+    if (active && item.y != 0xffffffffu) {
+        active = count_buf[ci] != 0u;
+    }
+#endif
     uint stride_words = stride / 4u;
     uint src_at = (args_offset / 4u) + id.x * stride_words;
     uint dst_at = id.x * stride_words;
@@ -145,10 +185,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint asked = 0;
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
+#ifndef SINGLE_MESH
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
     }
+#endif
     if (active && rkind <= 1) {
         // Draws: vertex or index count, then instances.
         uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
@@ -192,6 +234,28 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
+#ifdef SINGLE_MESH
+    // One record has no neighbours to reduce. Keep the inter-group
+    // saturating charge, including the last partial charge on overflow.
+    bool over = false;
+    if (active) {
+        uint was;
+        InterlockedMax(budget[1], asked, was);
+        InterlockedAdd(budget[2], asked, was);
+        if (cost != 0u) {
+            uint before;
+            InterlockedOr(budget[0], 0u, before);
+            while (before < BUDGET) {
+                uint next = min(BUDGET, before + cost);
+                uint prev;
+                InterlockedCompareExchange(budget[0], before, next, prev);
+                if (prev == before) break;
+                before = prev;
+            }
+            over = before >= BUDGET || cost > BUDGET - before;
+        }
+    }
+#else
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
     if (active && rkind > 2) {
@@ -244,6 +308,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         InterlockedMax(budget[1], largest_asked, was);
         InterlockedAdd(budget[2], all_asked, was);
     }
+#endif
     bool records_mode = (has_count & 16u) != 0;
     bool batched = records_mode && (has_count & 64u) != 0;
     // Bit 5: the records are drawn indexed, one instance of `corners` indices a group.
@@ -267,7 +332,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         return;
     }
+#ifndef SINGLE_MESH
     bool over = fits[gi] == 0;
+#endif
     {
         // Diagnostics, budget words 5 and 6: the records whose counts
         // leave here other than the title wrote them (5), all (6).
@@ -361,6 +428,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 }
 "#;
 
+pub(crate) mod pack;
+pub(crate) mod cursors;
+pub(crate) mod scalar;
+
 struct Clamp {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -402,6 +473,10 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 
 /// The clamp compiled from `source`.
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    make_with_words(device, source, CONSTANTS as u32)
+}
+
+fn make_with_words(device: &ID3D12Device, source: &str, words: u32) -> windows::core::Result<Clamp> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -434,7 +509,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
         return Err(e);
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
-    let root = root_signature(device)?;
+    let root = root_signature(device, words)?;
     // SAFETY: the blob's own bytes.
     unsafe {
         let bytes =
@@ -451,12 +526,12 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
     }
 }
 
-/// Constants b0 ([`CONSTANTS`] words), SRVs t0..t1, and UAVs u0..u2.
-fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+/// Constants b0 (ordinary clamp or packed mesh arguments), SRVs t0..t1, and UAVs u0..u2.
+fn root_signature(device: &ID3D12Device, words: u32) -> windows::core::Result<ID3D12RootSignature> {
     crate::host::root_signature_from_params(
         device,
         &[
-            crate::host::root_param_constants(0, CONSTANTS as u32),
+            crate::host::root_param_constants(0, words),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
@@ -658,12 +733,21 @@ fn alloc_gpu() -> Option<u64> {
     .map(|(_, gpu)| *gpu)
 }
 
+/// Only valid through the uninterrupted clamp loop of this flush. The
+/// intervening compute barrier and debug markers do not replace bindings.
+pub(crate) struct ClampBatch<'a> {
+    list: &'a HostList,
+    bound: Option<(&'static Clamp, u64)>,
+}
+
 /// Records, in `list`, the start of a batch of mesh records: the ring's
 /// place back to 0 (the caller orders it before the batch's clamps).
-pub(crate) fn mesh_records_batch_start(list: &HostList) -> bool {
-    let (Some(c), Some(budget), Some(alloc)) = (clamp(), list.budget(), alloc_gpu()) else {
-        return false;
-    };
+pub(crate) fn mesh_records_batch_start(list: &HostList, reuse: bool) -> Option<ClampBatch<'_>> {
+    start_with(list, clamp()?, reuse)
+}
+
+fn start_with<'a>(list: &'a HostList, c: &'static Clamp, reuse: bool) -> Option<ClampBatch<'a>> {
+    let (budget, alloc) = (list.budget()?, alloc_gpu()?);
     let mut constants = [0u32; CONSTANTS];
     constants[4] = BATCH_START;
     // SAFETY: an open list; our root signature and pipeline; live buffers.
@@ -679,7 +763,28 @@ pub(crate) fn mesh_records_batch_start(list: &HostList) -> bool {
         l.SetComputeRootUnorderedAccessView(5, alloc);
         l.Dispatch(1, 1, 1);
     }
-    true
+    Some(ClampBatch { list, bound: reuse.then_some((c, budget)) })
+}
+
+/// Start a batch with a private counter when possible. The shared counter
+/// still needs both its reset dispatch and the compute-to-compute barrier.
+/// Packed clamps replace u2, so they must use the shared path throughout.
+pub(crate) fn begin_mesh_batch(list: &HostList, reuse: bool, packed: bool) -> Option<ClampBatch<'_>> {
+    if !packed && cursors::enabled()
+        && let Some(batch) = cursors::begin(list)
+    {
+        return Some(batch);
+    }
+    // Only an uninterrupted sequence of single-record calls may retain
+    // the reset's PSO, root, budget and allocation counter.
+    let batch = if !packed && let Some(c) = scalar::selected() {
+        start_with(list, c, true)?
+    } else {
+        mesh_records_batch_start(list, reuse && !packed)?
+    };
+    crate::meshsteps::lap(crate::meshsteps::Step::F_START);
+    crate::meshrecords::compute_to_compute(list);
+    Some(batch)
 }
 
 /// Records, in `list`, the clamp of one mesh dispatch record at `src`
@@ -692,17 +797,21 @@ pub(crate) fn mesh_records_batch_start(list: &HostList) -> bool {
 /// at most `per_part` groups. No barrier: the caller orders the batch's
 /// clamps before its executions.
 pub(crate) fn mesh_records_batch_args(
-    list: &HostList,
+    batch: &ClampBatch<'_>,
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     stride: u32,
     (per_part, corners, rb): (u32, u32, u32),
     (ring, ring_bytes): (u64, u64),
 ) -> Option<(ID3D12Resource, u64)> {
+    let list = batch.list;
     let spec = (10, stride, 1);
     validate_layout(spec, src.1, count.map(|(_, off)| off))?;
     crate::meshsteps::lap(crate::meshsteps::Step::F_A_VALIDATE);
-    let (c, budget) = (clamp()?, list.budget()?);
+    let (c, budget) = match batch.bound {
+        Some(state) => state,
+        None => (clamp()?, list.budget()?),
+    };
     crate::meshsteps::lap(crate::meshsteps::Step::F_A_LOOKUP);
     let (dst, at) = list.indirect_slot(BATCH_RECORD_BYTES)?;
     crate::meshsteps::lap(crate::meshsteps::Step::F_A_SLOT);
@@ -716,8 +825,10 @@ pub(crate) fn mesh_records_batch_args(
         ring_bytes.min(u64::from(u32::MAX)) as u32,
         0,
     ];
-    record_clamp_at(c, &list.list, (&dst, at), budget, src, count, spec, RECORDS | RECORDS_BATCHED, words)
-        .then_some((dst, at))
+    record_clamp_at(
+        c, &list.list, (&dst, at), budget, src, count, spec,
+        RECORDS | RECORDS_BATCHED, words, batch.bound.is_some(),
+    ).then_some((dst, at))
 }
 
 /// Words of the clamp's constants (`b0`): the mesh records' three
@@ -945,7 +1056,7 @@ fn clamp_into_at(
     how: u32,
     records_words: [u32; 8],
 ) -> bool {
-    let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how, records_words);
+    let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how, records_words, false);
     if recorded {
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
     }
@@ -968,6 +1079,8 @@ fn record_clamp_at(
     (kind, stride, records): (u32, u32, u32),
     how: u32,
     records_words: [u32; 8],
+    // True only inside the batch that set this pipeline, root and UAVs 4 and 5.
+    bound: bool,
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -1030,7 +1143,7 @@ fn record_clamp_at(
         ring_bytes,
         spare,
     ];
-    record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records)]);
+    record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records)], bound);
     true
 }
 
@@ -1040,7 +1153,7 @@ type Pass = (u64, u64, u64, [u32; CONSTANTS], u32);
 
 /// Records `passes` into `l`, the passes alone (the caller orders them,
 /// [`clamp_into_at`]).
-fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: &[Pass]) {
+fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: &[Pass], mut bound: bool) {
     crate::meshsteps::lap(crate::meshsteps::Step::F_A_PREP);
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
@@ -1050,7 +1163,6 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
     // in `COMMON` / `GENERIC_READ` via implicit buffer promotion, and the
     // scratch destination stays `COMMON`, as the host copies do.
     unsafe {
-        let mut bound = false;
         for &(src_gpu, count_gpu, dst_gpu, constants, records) in passes {
             if records == 0 {
                 continue;

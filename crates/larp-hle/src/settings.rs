@@ -23,6 +23,7 @@ mod file;
 mod look;
 mod menu;
 mod share;
+mod cull_trial;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -727,6 +728,7 @@ fn presenter_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, l
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
     LIVE.store(live, Ordering::Relaxed);
+    cull_trial::install(live);
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);
         s.live = live;
@@ -1178,11 +1180,14 @@ pub unsafe fn asking(manager: usize) {
     lod_scale_once();
     #[cfg(feature = "diagnostics")]
     count::asked();
-    if !QUEUED.load(Ordering::Acquire) {
+    let trial = cull_trial::active();
+    if !trial && !QUEUED.load(Ordering::Acquire) {
         return;
     }
     #[cfg(feature = "diagnostics")]
-    count::waiting();
+    if QUEUED.load(Ordering::Acquire) {
+        count::waiting();
+    }
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let Some(m) = s.manager else { return };
@@ -1193,7 +1198,18 @@ pub unsafe fn asking(manager: usize) {
     };
     if busy {
         #[cfg(feature = "diagnostics")]
-        count::held();
+        if QUEUED.load(Ordering::Acquire) {
+            count::held();
+        }
+        return;
+    }
+    if trial && s.applied {
+        // SAFETY: same current block as the copy below. Only observe on the
+        // manager thread, after checking both pending flags. Changes still
+        // go through the regular live-settings queue.
+        unsafe { cull_trial::observe(&mut s.opts, (manager + m.current_at) as *const u8) };
+    }
+    if !QUEUED.load(Ordering::Acquire) {
         return;
     }
     // Aligned as the title's own blocks; a copy the title only reads.

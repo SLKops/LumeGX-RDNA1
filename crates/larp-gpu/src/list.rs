@@ -391,6 +391,16 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
     list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
 }
 
+/// Mark the entire logical recording, including parts detached later at waits.
+pub(crate) fn delivery_marks(this: This, f: impl Fn(&crate::submitgap::Stamp)) {
+    if this.is_null() { return; }
+    // SAFETY: same closed lists as host_lists_of, before detach. No references escape.
+    let list = unsafe { &*this.cast::<List>() };
+    for part in list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()) {
+        f(&part.delivery);
+    }
+}
+
 /// Runs `f` on the host list and draw state of the title's list `this`, if it is one of
 /// ours (its function table is ours) and has a host list: for work of the layer's that a
 /// hooked call of the title records in the middle of the list (`crate::rt`).
@@ -654,6 +664,9 @@ fn cut(this: This, wait: ValueWait) {
     // The title's queries open here go on in the next part.
     let open = crate::query::hand_over(current);
     current.close();
+    crate::timeline::links::record(|| crate::timeline::links::Row {
+        event: "cut_wait", list: current.id(), data: [fresh.id(), 0, 0, 0], ..Default::default()
+    });
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
         tracing::debug!(parts = list.earlier.len() + 2, "command lists: a list is cut at a wait for a memory value");
@@ -753,6 +766,9 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     let open = crate::query::hand_over(current);
     current.end_at_write();
     current.close();
+    crate::timeline::links::record(|| crate::timeline::links::Row {
+        event: "cut_write", list: current.id(), data: [fresh.id(), 0, 0, 0], ..Default::default()
+    });
     static ENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if ENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
         tracing::debug!(
@@ -1094,6 +1110,11 @@ extern "system" fn close(this: This) -> HRESULT {
         let _hook = crate::timeline::hook(false);
         close_inside(this)
     };
+    if crate::submitgap::on() {
+        let at = crate::timeline::now();
+        delivery_marks(this, |s| s.close(at));
+    }
+    crate::timeline::link_close(this);
     crate::timeline::list_close();
     result
 }
@@ -1135,6 +1156,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     with_state(this, |host, state| {
         host.reset();
+        crate::timeline::links::record(|| crate::timeline::links::Row {
+            event: "reset", list: host.id(), ..Default::default()
+        });
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
     });

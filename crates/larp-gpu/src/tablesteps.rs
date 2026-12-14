@@ -44,10 +44,11 @@ pub(crate) const POST: usize = 9;
 pub(crate) const POWN: usize = 10;
 pub(crate) const CHUNKS: usize = 11;
 pub(crate) const VIEW: usize = 12;
-pub(crate) const SAMPLERS: usize = 13;
+pub(crate) const ENTRIES: usize = 13;
+pub(crate) const SAMPLERS: usize = 14;
 /// A step the calibration uses.
-const SCRATCH: usize = 14;
-const NS: usize = 15;
+const SCRATCH: usize = 15;
+const NS: usize = 16;
 const NAMES: [&str; NS] = [
     "table_lists, whole",
     "heap lookup, host heap, region_in (stage_lists start)",
@@ -62,6 +63,7 @@ const NAMES: [&str; NS] = [
     "own lists put (stage_lists end)",
     "chunk unification (place + copies)",
     "list_views lookup + made",
+    "  in stand: tablefill::entries",
     "sampler_tables (stages without lists)",
     "(calibration)",
 ];
@@ -186,6 +188,11 @@ struct Side {
 #[derive(Clone, Default)]
 struct Totals {
     side: [Side; 2],
+    candidates: u64,
+    skipped: u64,
+    compared_pairs: u64,
+    skipped_pairs: u64,
+    shelf_copy_bytes: u64,
     samp_t: u64,
     samp_n: u64,
     samp_removed: u64,
@@ -217,6 +224,11 @@ impl Totals {
         self.samp_t += other.samp_t;
         self.samp_n += other.samp_n;
         self.samp_removed += other.samp_removed;
+        self.candidates += other.candidates;
+        self.skipped += other.skipped;
+        self.compared_pairs += other.compared_pairs;
+        self.skipped_pairs += other.skipped_pairs;
+        self.shelf_copy_bytes += other.shelf_copy_bytes;
     }
 }
 
@@ -249,6 +261,23 @@ impl Default for Thr {
 
 thread_local! {
     static TLS: RefCell<Thr> = RefCell::new(Thr::default());
+}
+
+pub(crate) fn shelf_candidate(pairs: usize, skipped: bool) {
+    TLS.with(|t| {
+        let acc = &mut t.borrow_mut().acc;
+        acc.candidates += 1;
+        if skipped {
+            acc.skipped += 1;
+            acc.skipped_pairs += pairs as u64;
+        } else {
+            acc.compared_pairs += pairs as u64;
+        }
+    });
+}
+
+pub(crate) fn shelf_copy(bytes: usize) {
+    TLS.with(|t| t.borrow_mut().acc.shelf_copy_bytes += bytes as u64);
 }
 
 /// An open step.
@@ -452,6 +481,14 @@ pub(crate) fn report(frames: f64) {
     let each = |ticks: u64, n: u64| if n > 0 { ticks as f64 * ns_per_tick / n as f64 } else { 0.0 };
     let per = |n: u64| n as f64 / frames;
     let [yes, no] = &totals.side;
+    tracing::info!(
+        "table shelf per frame: {:.0} eligible, {:.0} skipped, {:.0} record pairs compared, {:.0} skipped, {:.0} payload bytes copied",
+        per(totals.candidates),
+        per(totals.skipped),
+        per(totals.compared_pairs),
+        per(totals.skipped_pairs),
+        per(totals.shelf_copy_bytes)
+    );
     tracing::info!(
         "table steps (LARP_TABLE_STEPS): binds a frame: identical {:.0}, not identical {:.0}; timer: {:.2} ns an empty step's interval, {:.2} ns a whole step; {:.3} ns a tick",
         per(yes.binds),

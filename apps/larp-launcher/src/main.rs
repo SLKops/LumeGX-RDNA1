@@ -4,12 +4,14 @@
 //! Based on the Clancy launcher (ka1qux/clancy-larp v1.6.2, `clancy-launcher` and `clancy-net`,
 //! GPL-3.0-or-later as this project); its own look here (`ui.rs`).
 //!
-//! Arguments: `--lang en|pt` (the launcher's language, over `launcher.ini`); `--page 0..5` (the
+//! Arguments: `--lang en|pt` (the launcher's language, over `launcher.ini`); `--page 0..8` (the
 //! page it opens on); `--dry-run` (no window: prints what PLAY would write and start, to the
 //! console it was started from); `--update` (no window: what the update button does, told
 //! there); `--get-deps` (no window: the DLLs a new folder is offered, fetched and checked).
 #![windows_subsystem = "windows"]
 
+mod community;
+mod lab;
 mod deps;
 mod paths;
 mod play;
@@ -18,7 +20,7 @@ mod settings;
 mod system;
 mod texts;
 mod ui;
-mod update;
+mod update; mod recovery;
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -36,9 +38,10 @@ fn main() -> eframe::Result<()> {
     }
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([940.0, 720.0])
-            .with_min_inner_size([760.0, 480.0])
-            .with_title("LumeGX")
+            .with_inner_size([1160.,736.])
+            .with_decorations(false)
+            .with_min_inner_size([900.0, 560.0])
+            .with_title("LumeGX  •  Vista")
             .with_icon(std::sync::Arc::new(ui::window_icon())),
         centered: true,
         ..Default::default()
@@ -155,3 +158,4 @@ fn get_deps(root: &paths::Root) -> i32 {
     }
     i32::from(failed > 0)
 }
+

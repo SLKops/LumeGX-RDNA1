@@ -296,14 +296,20 @@ pub enum Kind {
 /// A settings `.ini` the user picks in Windows' file dialog: one to write (`save`: `name`
 /// offered, a file already there asked about) or one to read (it must exist).
 pub fn pick_ini(title: &str, name: &str, save: bool) -> Option<PathBuf> {
+    pick_file(title,name,save,"ini","Settings (*.ini)\0*.ini\0All files (*.*)\0*.*\0\0")
+}
+pub fn pick_zip(title: &str) -> Option<PathBuf> {
+    pick_file(title,"",false,"zip","Vista Lab (*.zip)\0*.zip\0\0")
+}
+fn pick_file(title:&str,name:&str,save:bool,extension:&str,pattern:&str)->Option<PathBuf>{
     use windows_sys::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
         OPENFILENAMEW,
     };
     let title = wide(title);
     // Pairs of a name and its pattern, each ended by a zero, the list by one more.
-    let filter: Vec<u16> = "Settings (*.ini)\0*.ini\0All files (*.*)\0*.*\0\0".encode_utf16().collect();
-    let ext = wide("ini");
+    let filter: Vec<u16> = pattern.encode_utf16().collect();
+    let ext = wide(extension);
     let mut file = vec![0u16; 1024];
     for (at, c) in name.encode_utf16().take(file.len() - 1).enumerate() {
         file[at] = c;

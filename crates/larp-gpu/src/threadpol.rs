@@ -36,6 +36,9 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(windows)]
+mod usage;
+
 /// What a thread is to the frame.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Role {
@@ -259,8 +262,10 @@ pub fn on_health(health: fn() -> String) {
 
 /// Called by the frame-rate line right after it: says which state the window
 /// it ended was in and the audio path's counters, and changes the state when
-/// the alternation says so. Says nothing with `LARP_FRAME_THREADS` off.
-pub(crate) fn window() {
+/// the alternation says so. CPU accounting is independent of priorities.
+pub(crate) fn window(frames: u64) {
+    #[cfg(windows)]
+    usage::window(frames);
     static CHANGED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let p = policy();
     if !p.frame {
