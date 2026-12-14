@@ -344,6 +344,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     else
 #endif
     over = fits[gi] == 0;
+#ifdef RECORD_STATS
     {
         // Diagnostics, budget words 5 and 6: the records whose counts
         // leave here other than the title wrote them (5), all (6).
@@ -361,6 +362,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             InterlockedAdd(budget[5], 1u, noted);
         }
     }
+#endif
     if (rkind <= 1) {
         if (over) {
             draw_counts = uint2(0, 0);
@@ -478,11 +480,16 @@ fn make() -> windows::core::Result<Clamp> {
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
     // Folded clamps sum their costs in eight partial sums (runs 129/130: about 0.55 ms less clamping);
     // LARP_CLAMP_PARTIALS=0 keeps the one ordered walk.
-    if std::env::var("LARP_CLAMP_PARTIALS").as_deref() != Ok("0") {
-        let fast = format!("#define FAST_FOLDED 1\n{SOURCE}");
-        return make_from(device, &fast);
+    // The counts of records clamped (budget words 5 and 6), two atomics a record: diagnostics builds only.
+    let mut source = String::new();
+    if cfg!(feature = "diagnostics") {
+        source.push_str("#define RECORD_STATS 1\n");
     }
-    make_from(device, SOURCE)
+    if std::env::var("LARP_CLAMP_PARTIALS").as_deref() != Ok("0") {
+        source.push_str("#define FAST_FOLDED 1\n");
+    }
+    source.push_str(SOURCE);
+    make_from(device, &source)
 }
 
 /// The clamp compiled from `source`.
