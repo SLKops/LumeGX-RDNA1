@@ -14,7 +14,12 @@
     float ratio = r2l * rcp(dc2);
     lo_.ld = float3(Lc.x * ilc, Lc.y * ilc, Lc.z * ilc);
     float nlc = mad(N.z, lo_.ld.z, mad(N.x, lo_.ld.x, N.y * lo_.ld.y));
+#ifdef TL_SHEEN
+    float2 lut2 = tex2(ta, 0xc80).SampleLevel(s_clamp_lin, float2(sgn_sqrt_u(nlc), lut_v(ratio)), 0).xy;
+    float lutv = lut2.x;
+#else
     float lutv = tex2(ta, 0xc80).SampleLevel(s_clamp_lin, float2(sgn_sqrt_u(nlc), lut_v(ratio)), 0).x;
+#endif
     float aa = aL * aL;
     float3 Rd = float3(mad(mad(Lc.x, ilc, -R.x), aa, R.x), mad(mad(Lc.y, ilc, -R.y), aa, R.y), mad(mad(Lc.z, ilc, -R.z), aa, R.z));
     float3 AP = A0 - P;
@@ -48,6 +53,22 @@
     lo_.gate = dI;
     lo_.invls = il2;
     lo_.d2 = dc2;
+#ifdef TL_SHEEN
+    // fuzz: the segment's point nearest the view ray (0x2b10-0x2be4)
+    lo_.fa = dI * lut2.y;
+    if (fz) {
+        float sV = mad(-Vr.z, sg.z, mad(-Vr.x, sg.x, -Vr.y * sg.y));
+        float AV = mad(AP.z, -Vr.z, mad(AP.x, -Vr.x, AP.y * -Vr.y));
+        float tf = saturate(mad(sV, AV, -sA) * rcp(mad(-sV, sV, s77 * s77)));
+        float3 Pf = float3(mad(sg.x, tf, AP.x), mad(sg.y, tf, AP.y), mad(sg.z, tf, AP.z));
+        float pv = mad(-Vr.z, Pf.z, mad(-Vr.x, Pf.x, -Vr.y * Pf.y));
+        float3 ef = float3(mad(pv, -Vr.x, -Pf.x), mad(pv, -Vr.y, -Pf.y), mad(pv, -Vr.z, -Pf.z));
+        float kf = saturate(rsqrt(mad(ef.z, ef.z, mad(ef.x, ef.x, ef.y * ef.y))) * s70);
+        float3 f = float3(mad(kf, ef.x, Pf.x), mad(kf, ef.y, Pf.y), mad(kf, ef.z, Pf.z));
+        const float3 lf = f * rsqrt(mad(f.z, f.z, mad(f.x, f.x, f.y * f.y)));
+        lo_.vdlf = mad(-Vr.z, lf.z, mad(-Vr.x, lf.x, -Vr.y * lf.y));
+    }
+#endif
     if (texA != 0u) {
         TextureCube<float4> tx = ResourceDescriptorHeap[title_slot(texA)];
         lo_.ta = tx.SampleLevel(s_clamp_lin, float3(bB, cTn, dD), 0).xyz;

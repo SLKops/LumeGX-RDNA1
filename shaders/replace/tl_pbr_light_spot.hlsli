@@ -11,7 +11,12 @@
     float ratio = r2l * rcp(r2l + l2);
     float cosL = saturate(mad(-D.z, Ln.z, mad(D.x, -Ln.x, -(D.y * Ln.y))));
     float h44l = U(h_lo(r40.y)), h44h = U(h_hi(r40.y));
+#ifdef TL_SHEEN
+    float2 lut2 = tex2(ta, 0xc80).SampleLevel(s_clamp_lin, float2(u, lut_v(ratio)), 0).xy;
+    float lutv = lut2.x;
+#else
     float lutv = tex2(ta, 0xc80).SampleLevel(s_clamp_lin, float2(u, lut_v(ratio)), 0).x;
+#endif
     Raw lp = raw_view(ta, A_LIGHTPROJ);
     bool nearok = -dDL <= ldf(lp, L << 3);
     float dR = asfloat(0x3a83126fu) + saturate(mad(R.z, D.z, mad(D.x, R.x, D.y * R.y)));
@@ -52,6 +57,21 @@
     lo_.df = dI * lutv;
     lo_.gate = dI;
     lo_.invls = il2;
+#ifdef TL_SHEEN
+    // fuzz: toward the view instead of the reflection (0x2618-0x26e4)
+    lo_.fa = dI * lut2.y;
+    if (fz) {
+        float fd = saturate(mad(mad(D.z, Vr.z, mad(D.x, Vr.x, D.y * Vr.y)), asfloat(0x3f8ccccdu), asfloat(0x3e4ccccdu))) + asfloat(0x3a83126fu);
+        float3 fp = float3(mad(D.x, -fd, Vr.x), mad(D.y, -fd, Vr.y), mad(D.z, -fd, Vr.z));
+        float tf = e2 * rcp(mad(D.z, fp.z, mad(D.x, fp.x, D.y * fp.y)));
+        float3 h = float3(mad(fp.x, tf, P.x - Cs.x), mad(fp.y, tf, P.y - Cs.y), mad(fp.z, tf, P.z - Cs.z));
+        float kf = saturate(s70 * rsqrt(mad(h.z, h.z, mad(h.x, h.x, h.y * h.y))));
+        float3 f = float3(mad(h.x, kf, Lp.x), mad(h.y, kf, Lp.y), mad(h.z, kf, Lp.z));
+        float f2 = mad(f.z, f.z, mad(f.x, f.x, f.y * f.y));
+        const float3 lf = asfloat(0x38d1b717u) < f2 ? rsqrt(f2) * f : Ln;
+        lo_.vdlf = mad(-Vr.z, lf.z, mad(-Vr.x, lf.x, -Vr.y * lf.y));
+    }
+#endif
     if (texA != 0u) {
         float pD = h_hi(r20.z) * mad(D.z, Ln.z, mad(D.x, Ln.x, D.y * Ln.y));
         float pB = h_lo(r20.z) * mad(Bv.z, Ln.z, mad(Bv.x, Ln.x, Bv.y * Ln.y));

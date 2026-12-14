@@ -1,13 +1,33 @@
 // One clustered light: the body of tl_main's light loop (console 0x1770-0x39cc). Textual include: it reads
 // tl_main's locals and adds to dacc, tacc and sacc. L is the light, rb its record's byte offset.
 {
+#ifdef TL_SHEEN
+#define WETL asfloat(asuint(wet) | zb)
+#define M41L asfloat(asuint(m41) | zb)
+#else
+#define WETL wet
+#define M41L m41
+#endif
     uint4 r40 = ld4(lr, rb + 0x40u);
     float kr = ub(r40.w, 3) * K255;
     // The roughness terms (0x9a0 and, widened by the light, 0x17c8): one formula for both.
-    float rL = rr;
-    if (!(kr <= 0.0f)) rL = mad(kr, 1.0f - rr, rr);
+#ifdef TL_SHEEN
+    // zb is 0 but not known to the compiler: terms of these values are made per light, not kept from before
+    // the loop.
+    const uint zb = rb >> 31;
+    // The view and reflection vectors are made again from the camera ray (as in tl_main) rather than kept.
+    const float vinvl = asfloat(asuint(vinv) | zb);
+    const float3 Vr = float3(vinvl * r0, vinvl * r1, vinvl * r2);
+    const float dvnl = 2.0f * mad(Vr.z, N.z, mad(Vr.x, N.x, Vr.y * N.y));
+    const float3 R = float3(mad(vinvl, r0, -(dvnl * N.x)), mad(vinvl, r1, -(dvnl * N.y)), mad(vinvl, r2, -(dvnl * N.z)));
+    const float rrl = asfloat(asuint(rr) | zb), nvl = asfloat(asuint(nv) | zb);
+#else
+    const float rrl = rr, nvl = nv;
+#endif
+    float rL = rrl;
+    if (!(kr <= 0.0f)) rL = mad(kr, 1.0f - rrl, rrl);
     float aL = max(0.001f, rL * rL);
-    float lamL = sqrt(mad(nv * nv, mad(-aL, aL, 1.0f), aL * aL));
+    float lamL = sqrt(mad(nvl * nvl, mad(-aL, aL, 1.0f), aL * aL));
     float lodS = saturate(asfloat(0x3f8b2164u) * (rL + asfloat(0xbda3d70au)));
     uint4 r00 = ld4(lr, rb), r10 = ld4(lr, rb + 0x10u), r20 = ld4(lr, rb + 0x20u);
     const float3 C = asfloat(r00.xyz);
@@ -31,10 +51,10 @@
             float g = 1.0f;
             if (!flagA) {
                 if (((r10.z >> 22) & 1u) == 1u) g = wet;
-                if (((r10.z >> 23) & 1u) == 1u) g = 1.0f - wet;
+                if (((r10.z >> 23) & 1u) == 1u) g = 1.0f - WETL;
             }
             if (((r10.z >> 20) & 1u) == 1u) g = g * m41;
-            float vv = ((r10.z >> 21) & 1u) == 1u ? g * (1.0f - m41) : g;
+            float vv = ((r10.z >> 21) & 1u) == 1u ? g * (1.0f - M41L) : g;
             if ((r10.z & 0x1000000u) != 0u) {
                 float cp = 1.0f;
                 uint r3c = ld1(lr, rb + 60u);
@@ -111,6 +131,9 @@
             LightOut lo_;
             lo_.ld = Ln; lo_.ls = Ln; lo_.sa = 0.0f; lo_.df = 0.0f; lo_.gate = 0.0f; lo_.invls = 1.0f; lo_.d2 = d2;
             lo_.ta = 1.0f; lo_.tbd = 1.0f; lo_.tbs = 1.0f;
+#ifdef TL_SHEEN
+            lo_.fa = 0.0f; lo_.vdlf = 0.0f;   // each light type sets vdlf where the fuzz is on
+#endif
 
             if (type == 1u) {
                 #include "tl_pbr_light_spot.hlsli"
@@ -175,6 +198,87 @@
             float lum = mad(asfloat(0x3d93a92au), SC2.z, mad(asfloat(0x3e59999au), SC2.x, asfloat(0x3f372474u) * SC2.y));
             SC2 = mad(lum - SC2, desat, SC2);
 
+            // ---- BRDF with the cloth lobes (0x4024-0x44d4) ----
+#ifdef TL_SHEEN
+            if (lo_.gate > 0.0f) {
+                // The sheen's own roughness, widened by the light like the specular one (0x1a94-0x1c14).
+                const int3 xyl = int3(int(0.5f + fx), int(0.5f + fy), int(zb));
+                const float f90l = asfloat(asuint(f90) | zb);
+                const float3 F0l = asfloat(asuint(F0) | zb);
+                const Cloth cl = cloth(ta, xyl);
+                const float3 shc = cl.shc;
+                const float shm = max(max(shc.x, shc.y), shc.z);
+                const float w42 = cl.w42, g43 = cl.g43, s44 = cl.s44;
+                const float g0x = tex2(ta, 0x1240).Load(xyl).x;
+                float sr = 1.0f - g0x;
+                {
+                    float krs = ub(ld1(lr, rb + 0x4cu), 3) * K255;
+                    if (!(krs <= 0.0f)) sr = mad(krs, g0x, sr);
+                }
+                const float saL = max(asfloat(0x3a83126fu), sr * sr);
+                const float lvL = charlie_l(nvl, saL);
+                const float dfgL = tex2(ta, 0x1080).SampleLevel(s_clamp_tri, float2(nvl, sr), 0).w;
+                float fI = float((r30.w >> 16) & 255u) * (K255 * lo_.fa);
+                float vdlf = lo_.vdlf;
+                float a = aL;
+                float omnv = 1.0f - nvl, omnl = 1.0f - ndl;
+                float ldh2 = ldh * ldh;
+                float p75 = omnv * omnv, p72 = omnl * omnl;
+                p75 = p75 * p75; p72 = p72 * p72;
+                float fv = p75 * omnv, fl = p72 * omnl;
+                float a2x = a + a;
+                float s71 = mad(p72, omnl, fv);
+                float fd = mad(ldh2, a2x, -1.0f) * fv;
+                s71 = mad(fd, fl, s71);
+                float am = s44 == 0.0f ? mad(a, 0.5f, -1.0f) : -0.5f;
+                float e = mad(fl, am, 1.0f) * mad(am, fv, 1.0f);
+                float dm = mad(asfloat(0xbddc2d7du), a, KPI) * mad(s71, ldh2 * a2x, e);
+                float hg = 0.0f;
+                if (fz && s44 > 0.0f) {
+                    float h = mad(g43 + g43, vdlf, mad(g43, g43, 1.0f));
+                    float n = ((KPI * s44) * mad(asfloat(0xbf6ba0d0u), g43, 1.0f)) * e;
+                    dm = dm * w42;
+                    hg = n * mad(mad(-g43, g43, 1.0f), rcp(exp2(1.5f * log2(h))), 2.0f);
+                }
+                float isa = rcp(saL);
+                float sn2 = mad(-nhs, nhs, 1.0f);
+                float a2 = a * a;
+                float spw = exp2((0.5f * isa) * log2(sn2));
+                float an = nhs * a;
+                float dterm = a * rcp(mad(an, an, sn2));
+                dterm = dterm * dterm;
+                float lamLs = sqrt(mad(nls * nls, mad(-a, a, 1.0f), a2));
+                float vis = (rcp(mad(lamLs, nvl, nls * lamL)) * 0.5f) * nls;
+                float lhe = (asfloat(0x3a83126fu) + lhs) * a2;
+                float visv = (vis * (KPI * dterm)) * (lhe * rcp(mad(0.25f * rsrc, mad(3.0f, a, rsrc), lhe)));
+                float omlh = 1.0f - lhs;
+                float o2 = omlh * omlh;
+                o2 = o2 * o2;
+                float fc = o2 * omlh;
+                float3 F = mad(fc, f90l - F0l, F0l);
+                float pa = mad(a, asfloat(0x3f3bc212u), asfloat(0xc02784cbu));
+                pa = mad(pa, a, asfloat(0x403168f1u));
+                pa = mad(pa, a, asfloat(0xbe4fa051u));
+                float pn = mad(nls, asfloat(0x4090924fu), asfloat(0xc15b4140u));
+                pn = mad(pn, nls, asfloat(0x417e370du));
+                pn = mad(pn, nls, asfloat(0xc111d1a2u));
+                pn = mad(pn, nls, asfloat(0x404615a0u));
+                float ms = rcp(mad(((asfloat(0xbfbacd9fu) * a) * pa) * nls, pn, 1.0f)) + -1.0f;
+                float3 spec = (visv * F) * mad(ms, F0l, 1.0f);
+                float3 omF = 1.0f - F;
+                float lvl = charlie_l(nls, saL);
+                float dsh = ((0.15915494f * nls) * (2.0f + isa)) * spw;
+                float sa2 = asfloat(0x3f8020c5u) * (saL * saL);
+                float snrm = sa2 * rcp(mad(0.25f * rsrc, mad(3.0f, saL, rsrc), sa2));
+                float vsh = rcp(max(asfloat(0x38d1b717u), ((4.0f * nvl) * nls) * ((1.0f + lvL) + lvl)));
+                float sbr = (dsh * vsh) * snrm;
+                float base = max(0.0f, mad(-shm, dfgL, 1.0f));
+                float hgI = hg * fI;
+                dacc = mad(mad((omF * dm) * lo_.df, base, hgI), DC, dacc);
+                tacc = mad(omF * tI, base, tacc);
+                sacc = mad(SC2 * lo_.sa, mad(spec, base, sbr * shc), sacc);
+            }
+#else
             // ---- BRDF (0x3798-0x39cc) ----
             if (lo_.gate > 0.0f) {
                 float a = aL;
@@ -227,6 +331,9 @@
                 tacc = mad(omF, tI, tacc);
                 sacc = mad(spec, lo_.sa, sacc);
             }
+#endif
         }
     }
 }
+#undef WETL
+#undef M41L

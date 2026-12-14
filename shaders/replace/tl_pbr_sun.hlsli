@@ -129,6 +129,70 @@
         const float a2 = a * a, oma2 = mad(-a, a, 1.0f);
         const float lam = sqrt(mad(nv * nv, oma2, a2));
 
+#ifdef TL_SHEEN
+        // ---- BRDF with the cloth lobes (0x2214-0x27fc of the sheen variant 78a7a69c077ecfdc) ----
+        // The sheen's roughness is widened by the same setting; the fuzz looks along the sun's direction.
+        const Cloth cl = cloth(ta, xy);
+        const float shm = max(max(cl.shc.x, cl.shc.y), cl.shc.z);
+        float srs = rough0;
+        if (bias > 0.0f) srs = mad(bias, g0.x, rough0);
+        const float saS = max(asfloat(0x3a83126fu), srs * srs);
+        const float lvS = charlie_l(nv, saS);
+        const float dfgS = tex2(ta, 0x1080).SampleLevel(s_clamp_tri, float2(nv, srs), 0).w;
+        const float2 area2 = tex2(ta, 0xc80).SampleLevel(s_clamp_lin, float2(sgn_sqrt_u(ndl), 1.0f), 0).xy;
+        const float vdlS = mad(-Vr.z, Ld.z, mad(-Vr.x, Ld.x, -Vr.y * Ld.y));
+        float omnl = 1.0f - ndlD, omnv = 1.0f - nv;
+        float t2 = ldh * ldh;
+        t2 = mad(ldh, ldh, t2);
+        float p61 = omnl * omnl, p64 = omnv * omnv;
+        p61 = p61 * p61; p64 = p64 * p64;
+        float fl = p61 * omnl, fv = p64 * omnv;
+        float am = cl.s44 == 0.0f ? mad(a, 0.5f, -1.0f) : -0.5f;
+        float dsum = mad(p61, omnl, fv);
+        dsum = mad(fl * fv, mad(t2, a, -1.0f), dsum);
+        float e = mad(am, fl, 1.0f) * mad(am, fv, 1.0f);
+        float dm = mad(asfloat(0xbddc2d7du), a, KPI) * mad(dsum, t2 * a, e);
+        float hg = 0.0f;
+        if (fz && cl.s44 > 0.0f) {
+            float h = mad(cl.g43 + cl.g43, vdlS, mad(cl.g43, cl.g43, 1.0f));
+            float n = ((KPI * cl.s44) * mad(asfloat(0xbf6ba0d0u), cl.g43, 1.0f)) * e;
+            dm = dm * cl.w42;
+            hg = n * mad(mad(-cl.g43, cl.g43, 1.0f), rcp(exp2(1.5f * log2(h))), 2.0f);
+        }
+        float isa = rcp(saS);
+        float sn2 = mad(-nhs, nhs, 1.0f);
+        float spw = exp2((0.5f * isa) * log2(sn2));
+        float an = a * nhs;
+        float dterm = a * rcp(mad(an, an, sn2));
+        dterm = dterm * dterm;
+        float lamLs = sqrt(mad(nls * nls, oma2, a2));
+        float vis = (rcp(mad(lamLs, nv, lam * nls)) * 0.5f) * nls;
+        float lhe = a2 * (asfloat(0x3a83126fu) + lhs);
+        float visv = (vis * (KPI * dterm)) * (lhe * rcp(mad(0.25f * c118.x, mad(3.0f, a, c118.x), lhe)));
+        float omlh = 1.0f - lhs;
+        float o2 = omlh * omlh;
+        o2 = o2 * o2;
+        float fc = o2 * omlh;
+        float3 F = mad(fc, f90 - F0, F0);
+        float pa = mad(a, asfloat(0x3f3bc212u), asfloat(0xc02784cbu));
+        float pn = mad(nls, asfloat(0x4090924fu), asfloat(0xc15b4140u));
+        pa = mad(pa, a, asfloat(0x403168f1u));
+        pn = mad(pn, nls, asfloat(0x417e370du));
+        pa = mad(pa, a, asfloat(0xbe4fa051u));
+        pn = mad(pn, nls, asfloat(0xc111d1a2u));
+        pn = mad(pn, nls, asfloat(0x404615a0u));
+        float ms = rcp(mad(((asfloat(0xbfbacd9fu) * nls) * pn) * a, pa, 1.0f)) + -1.0f;
+        float3 spec = (visv * F) * mad(ms, F0, 1.0f);
+        float lvl = charlie_l(nls, saS);
+        float dsh = ((0.15915494f * nls) * (2.0f + isa)) * spw;
+        float vsh = rcp(max(asfloat(0x38d1b717u), ((4.0f * nv) * nls) * ((1.0f + lvS) + lvl)));
+        float sa2 = asfloat(0x3f8020c5u) * (saS * saS);
+        float snrm = sa2 * rcp(mad(0.25f * c118.x, mad(3.0f, saS, c118.x), sa2));
+        float sbr = (dsh * vsh) * snrm;
+        float base = max(0.0f, mad(-shm, dfgS, 1.0f));
+        sacc = scol * mad(spec, base, sbr * cl.shc);
+        dacc = tint * mad(((1.0f - F) * dm) * area2.x, base, hg * area2.y);
+#else
         // ---- BRDF (0x1f90-0x21a0) ----
         float area = tex2(ta, 0xc80).SampleLevel(s_clamp_lin, float2(sgn_sqrt_u(ndl), 1.0f), 0).x;
         float omnl = 1.0f - ndlD, omnv = 1.0f - nv;
@@ -166,5 +230,6 @@
         float ms = rcp(mad(((asfloat(0xbfbacd9fu) * nls) * pn) * a, pa, 1.0f)) + -1.0f;
         sacc = scol * ((F * visv) * mad(ms, F0, 1.0f));
         dacc = (area * tint) * ((1.0f - F) * dm);
+#endif
     }
 }

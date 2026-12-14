@@ -155,7 +155,77 @@ struct LightOut {
     float3 ta;      // projector colour (v76..v78)
     float3 tbd;     // second texture, diffuse sample (v87..v89)
     float3 tbs;     // second texture, specular sample (v80..v82)
+#ifdef TL_SHEEN
+    float  fa;      // fuzz attenuation (the area table's second channel)
+    float  vdlf;    // -V . fuzz direction
+#endif
 };
+
+#ifdef TL_SHEEN
+// The sheen visibility term exp(L(x)) for sheen alpha sa: a fitted curve, split at x = 0.5.
+float charlie_l(float x, float sa)
+{
+    float om = 1.0f - sa;
+    float r = mad(-om, om, 1.0f);
+    float d = mad(r, asfloat(0xbf3423b8u), asfloat(0xbfa31023u));
+    float c = mad(r, asfloat(0x3cf78ff0u), asfloat(0x3e2c0ad0u));
+    float b = mad(r, asfloat(0x3f0169c0u), asfloat(0x4054c227u));
+    float a = mad(r, asfloat(0xc071bda0u), asfloat(0x41ca9893u));
+    float e = asfloat(0x3f0a0470u) * r;
+    float l;
+    if (x < 0.5f) {
+        l = mad(d, x, e + asfloat(0xc09b826bu));
+        l = mad(a, rcp(mad(exp2(log2(x) * c), b, 1.0f)), l);
+    } else {
+        float x1 = 1.0f - x;
+        float h = mad(asfloat(0xbeb423b8u), r, e + asfloat(0xc0afe46fu));
+        l = mad(-d, x1, asfloat(0x409b826bu) - e);
+        h = mad(a, rcp(mad(exp2(-c), b, 1.0f)), h);
+        l = mad(2.0f, h, l);
+        l = mad(-a, rcp(mad(exp2(log2(x1) * c), b, 1.0f)), l);
+    }
+    return exp2(asfloat(0x3fb8aa3bu) * l);
+}
+
+// The cloth's per-pixel terms (0x7c4-0x960): sheen colour, and the fuzz weight w42, phase g43 and strength
+// s44 where the fuzz input (0xbc0 .w) is positive. Read again where used rather than kept through the loop;
+// xy.z is a mip level that is 0 but not known to the compiler inside the loop, so the reads stay there.
+struct Cloth { float3 shc; float w42, g43, s44; };
+Cloth cloth(uint ta, int3 xy)
+{
+    Cloth c;
+    const float smask = 1.0f - tex2(ta, 0xfa0).Load(xy, int2(0, 0)).y;
+    float3 g13 = tex2(ta, 0x13c0).Load(xy, int2(0, 0)).xyz;
+    float c94w = tex2(ta, 0xbc0).Load(xy, int2(0, 0)).w;
+    c.shc = float3(g13.x * smask, g13.y * smask, g13.z * smask);
+    c.w42 = 1.0f; c.g43 = 0.0f; c.s44 = 0.0f;
+    if (c94w > 0.0f) {
+        float u = saturate(smask * c94w);
+        float b = saturate(u + u);
+        float q = asfloat(0x3e4ccccdu) * u;
+        if (q > 0.0f) {
+            float e = exp2(rcp(max(asfloat(0x38d1b717u), q)) * mad(b * b, asfloat(0x3dbb208eu), asfloat(0xbdc4f9d9u)));
+            c.s44 = (0.25f * e) * mad(e, e, 3.0f);
+        }
+        c.g43 = asfloat(0x3f666666u) * saturate((u + -0.5f) * 2.0f);
+        c.w42 = mad(asfloat(0xbf19999au), b, 1.0f);
+    }
+    return c;
+}
+#endif
+
+// The subsurface profile's colour (0x740-0x7c0), from the 0x920 target.
+float3 sss_profile(uint ta, float4 g73)
+{
+    float l15 = max(0.0f, 15.0f * g73.z);
+    float fl = floor(l15), ff = frac(l15);
+    float u0 = mad(g73.x, asfloat(0x3d700000u), asfloat(0x3b000000u));
+    float vv = mad(g73.y, asfloat(0x3f700000u), asfloat(0x3d000000u));
+    Texture2D<float4> t93 = tex2(ta, 0xba0);
+    float3 la = t93.SampleLevel(s_clamp_tri, float2(mad(0.0625f, fl, u0), vv), 0).xyz;
+    float3 lb = t93.SampleLevel(s_clamp_tri, float2(mad(0.0625f, fl + 1.0f, u0), vv), 0).xyz;
+    return KPI * mad(lb - la, ff, la);
+}
 
 // Water absorption (0x4f0-0x740): computed where a light asks for it (record +0x18 bit 18), not kept.
 float3 water_sigma(uint ta, uint tb, float3 P)
@@ -212,9 +282,19 @@ PSOut tl_main(float4 frag)
     Raw fr = raw_view(ta, A_FRAME);
     uint2 dim61 = ld2(fr, 0x384);
     uint flags = ld1(fr, 0x70c);
+#ifdef TL_SHEEN
+    float3 gfa = tex2(ta, 0xfa0).Load(xy).yzw;
+    float2 g125 = gfa.yz;
+#else
     float2 g125 = tex2(ta, 0xfa0).Load(xy).zw;
+#endif
     uint stencil = asuint(tex2(ta, 0x6c0).Load(xy).y);
+#ifdef TL_SHEEN
+    float4 c94w = tex2(ta, 0xbc0).Load(xy);
+    float3 c94 = c94w.xyz;
+#else
     float3 c94 = tex2(ta, 0xbc0).Load(xy).xyz;
+#endif
     uint bits61 = tex2u(ta, 0x7a0).Load(int3(min(dim61.x - 1u, x), min(dim61.y - 1u, y >> 4), 0)).x;
     float d124 = tex2(ta, 0xf80).Load(xy).x;
     float4 g73 = tex2(ta, 0x920).Load(xy);
@@ -286,20 +366,30 @@ PSOut tl_main(float4 frag)
     float pwx = P.x - wc.x, pwy = P.y - wc.y;
 
     // ---- subsurface profile, roughness, view (0x740-0x9a0) ----
-    float3 sss;
-    {
-        float l15 = max(0.0f, 15.0f * g73.z);
-        float fl = floor(l15), ff = frac(l15);
-        float u0 = mad(g73.x, asfloat(0x3d700000u), asfloat(0x3b000000u));
-        float vv = mad(g73.y, asfloat(0x3f700000u), asfloat(0x3d000000u));
-        Texture2D<float4> t93 = tex2(ta, 0xba0);
-        float3 la = t93.SampleLevel(s_clamp_tri, float2(mad(0.0625f, fl, u0), vv), 0).xyz;
-        float3 lb = t93.SampleLevel(s_clamp_tri, float2(mad(0.0625f, fl + 1.0f, u0), vv), 0).xyz;
-        sss = KPI * mad(lb - la, ff, la);
+#ifndef TL_SHEEN
+    float3 sss = sss_profile(ta, g73);
+#endif
+#ifdef TL_SHEEN
+    // ---- cloth: sheen colour, roughness, fuzz (0x7c4-0x960, 0x974-0xa1c) ----
+    const float smask = 1.0f - gfa.x;
+    float g13w = tex2(ta, 0x13c0).Load(xy).w;
+    const bool fz = c94w.w > 0.0f;
+    float sgl = g13w;
+    if (wdepth <= 0.0f) {
+        Raw s2c = raw_view(ta, A_SSRCB);
+        uint hw = ld1(s2c, 0x1c0);
+        float h0 = f16tof32(hw), ri = rcp(f16tof32(hw >> 16) - h0);
+        ri = isinf(ri) ? abs(ri) : ri;
+        float t = min(1.0f, max(-(ri * h0), 0.0f));
+        t = min(asfloat(0x3f666666u), (ldf(s2c, 0x1ac) * t) + (1.0f - g13w));
+        sgl = 1.0f - t;
     }
+    float rr = mad(sgl - rough0, smask, rough0);
+#else
     float4 f634 = ldf4(fr, 0x634);
     float rr = saturate(rough0 + f634.x);
     rr = mad(f634.z, f634.y - rr, rr);
+#endif
     float vinv = rsqrt(mad(r2, r2, mad(r0, r0, r1 * r1)));
     const float3 Vr = float3(vinv * r0, vinv * r1, vinv * r2);
     const float f90 = saturate(mad(16.5f, F0.z, mad(16.5f, F0.x, 16.5f * F0.y)));
@@ -440,10 +530,23 @@ PSOut tl_main(float4 frag)
 
     // ---- image-based terms (0x3a00-0x3cdc) ----
     // Values the loop does not read are loaded again here rather than kept through it.
-    g73 = tex2(ta, 0x920).Load(xy, int2(0, 0));
-    g125 = tex2(ta, 0xfa0).Load(xy, int2(0, 0)).zw;
+#ifdef TL_SHEEN
+    const int3 xq = int3(int(0.5f + fx), int(0.5f + fy), 0); // x and y are not kept through the loop
+#else
+    const int3 xq = xy;
+#endif
+    g73 = tex2(ta, 0x920).Load(xq, int2(0, 0));
+    g125 = tex2(ta, 0xfa0).Load(xq, int2(0, 0)).zw;
     const uint matid2 = (uint(255.0f * g125.y) << 8) | uint(255.0f * g125.x);
-    lin = dnf * rcp(mad(dfn, abs(tex2(ta, 0xf80).Load(xy, int2(0, 0)).x), c2c.z));
+#ifdef TL_SHEEN
+    {
+        // ta >> 31 is 0: the camera terms are read and made again here rather than kept through the loop
+        const float4 c2cq = ldf4(cam, 0x2cu + ((ta >> 31) << 4));
+        lin = (c2cq.w * c2cq.z) * rcp(mad(c2cq.w - c2cq.z, abs(tex2(ta, 0xf80).Load(xq, int2(0, 0)).x), c2cq.z));
+    }
+#else
+    lin = dnf * rcp(mad(dfn, abs(tex2(ta, 0xf80).Load(xq, int2(0, 0)).x), c2c.z));
+#endif
     pwx = P.x - wc.x;
     float2 c4c = asfloat(ld2(cam, 0x4c));
     Raw ex = raw_view(ta, A_EXPO);
@@ -454,6 +557,30 @@ PSOut tl_main(float4 frag)
     float3 sp = tex2(ta, 0xfc0).SampleLevel(s_clamp_lin, uvh, 0).xyz;
     float3 fdiff = f90 - F0;
     float il_ = rcp(lut.y) + -1.0f;
+#ifdef TL_SHEEN
+    // (0x4508-0x47c8) The cloth's environment: with a sheen colour the specular reads 0x640 and the sheen 0x720,
+    // without one the other way round; both scaled down by the sheen's albedo.
+    float3 g50 = tex2(ta, 0x640).SampleLevel(s_clamp_point, uvh, 0).xyz;
+    const int3 xyp = int3(xq.xy, int(asuint(0.5f + fx) >> 31)); // the reads before the loop are not reused
+    const Cloth clp = cloth(ta, xyp);
+    const float3 shc = clp.shc;
+    float3 sss = sss_profile(ta, g73);
+    if (fz && clp.s44 > 0.0f) sss = sss * clp.w42;
+    const float shm = max(max(shc.x, shc.y), shc.z);
+    const float dfgB = tex2(ta, 0x1080).SampleLevel(s_clamp_tri, float2(nv, 1.0f - tex2(ta, 0x1240).Load(xyp).x), 0).w;
+    const bool hasSh = shc.x > 0.0f || shc.y > 0.0f || shc.z > 0.0f;
+    float3 e1 = hasSh ? g50 : gi, e2 = hasSh ? gi : g50;
+    float3 espc = mad(lut.x, fdiff, lut.y * F0);
+    float3 gg = expo.x * e1;
+    float glum = mad(asfloat(0x3d93a92au), gg.z, mad(asfloat(0x3e59999au), gg.x, asfloat(0x3f372474u) * gg.y));
+    gg = mad(mad(e1, -expo.x, glum), desat, gg);
+    float3 gg2 = expo.x * e2;
+    float glum2 = mad(asfloat(0x3d93a92au), gg2.z, mad(asfloat(0x3e59999au), gg2.x, asfloat(0x3f372474u) * gg2.y));
+    gg2 = mad(mad(e2, -expo.x, glum2), desat, gg2);
+    float sbase = max(0.0f, mad(-shm, dfgB, 1.0f));
+    float3 amb = (expo.x * (((1.0f - espc) * lut.z) * sp)) * sbase;
+    float3 env = mad(dfgB * shc, gg2, ((mad(il_, F0, 1.0f) * espc) * gg) * sbase);
+#else
     float3 gg = expo.x * gi;
     float glum = mad(asfloat(0x3d93a92au), gg.z, mad(asfloat(0x3e59999au), gg.x, asfloat(0x3f372474u) * gg.y));
     float3 tdif = mad(-lut.x, fdiff, mad(-lut.y, F0, 1.0f)) * lut.z;
@@ -462,6 +589,7 @@ PSOut tl_main(float4 frag)
     float3 amb = expo.x * (tdif * sp);
     gg = mad(gd, desat, gg);
     float3 env = (mad(il_, F0, 1.0f) * espc) * gg;
+#endif
     uint fogsel = (stencil & 3u) == 1u ? 1u : 0u;
     if (!inmask) fogsel |= (ld1(mb, mat_row(ta, matid2) * 32u + 4u) >> 1) & 1u;
     if (fogsel != 0u) {
@@ -496,7 +624,15 @@ PSOut tl_main(float4 frag)
             bd *= rsqrt(mad(bd.z, bd.z, mad(bd.x, bd.x, bd.y * bd.y)));
             float rmx = max(asfloat(0x3dcccccdu), rr);
             float dd_ = rmx - bl;
+#ifdef TL_SHEEN
+            const float vinvq = asfloat(asuint(vinv) | (asuint(0.5f + fx) >> 31));
+            const float3 Vq = float3(vinvq * r0, vinvq * r1, vinvq * r2);
+            const float dvnq = 2.0f * mad(Vq.z, N.z, mad(Vq.x, N.x, Vq.y * N.y));
+            const float3 Rq = float3(mad(vinvq, r0, -(dvnq * N.x)), mad(vinvq, r1, -(dvnq * N.y)), mad(vinvq, r2, -(dvnq * N.z)));
+            float dr = mad(bd.z, Rq.z, mad(bd.x, Rq.x, bd.y * Rq.y)) * ibl;
+#else
             float dr = mad(bd.z, R.z, mad(bd.x, R.x, bd.y * R.y)) * ibl;
+#endif
             float pa = asfloat(0x40490fdbu) * abs(dd_);
             float ids = rcp(l44.z - l44.y);
             ids = isinf(ids) ? abs(ids) : ids;
@@ -539,9 +675,15 @@ PSOut tl_main(float4 frag)
     dsum = mad(dl2 - dsum, desat, dsum);
     float3 Dd = expo.y * dsum;
     float4 rt0;
+#ifdef TL_SHEEN
+    rt0.x = mad(expo.y, outc.x, Dd.x * g73.x);
+    rt0.y = mad(expo.y, outc.y, Dd.y * g73.y);
+    rt0.z = mad(expo.y, outc.z, Dd.z * g73.z);
+#else
     rt0.x = mad(Dd.x, g73.x, so.x);
     rt0.y = mad(Dd.y, g73.y, so.y);
     rt0.z = mad(Dd.z, g73.z, so.z);
+#endif
     float3 sa2 = mad(l40, Dd, so);
     rt0.w = mad(asfloat(0x3d93a92au), sa2.z, mad(asfloat(0x3e59999au), sa2.x, asfloat(0x3f372474u) * sa2.y));
     uint hx = f16_rne(min(65504.0f, Dd.x)), hy = f16_rne(min(65504.0f, Dd.y)), hz = f16_rne(min(65504.0f, Dd.z));

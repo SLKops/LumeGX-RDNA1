@@ -3,7 +3,12 @@
     float u = sgn_sqrt_u(NL);
     float ratio = r2l * rcp(d2);
     float cTn = mad(-T.z, Ln.z, -mad(T.x, Ln.x, T.y * Ln.y));
+#ifdef TL_SHEEN
+    float2 lut2 = tex2(ta, 0xc80).SampleLevel(s_clamp_lin, float2(u, lut_v(ratio)), 0).xy;
+    float lutv = lut2.x;
+#else
     float lutv = tex2(ta, 0xc80).SampleLevel(s_clamp_lin, float2(u, lut_v(ratio)), 0).x;
+#endif
     float LR = mad(Lv.z, R.z, mad(Lv.x, R.x, Lv.y * R.y));
     float3 e = float3(mad(LR, R.x, -Lv.x), mad(LR, R.y, -Lv.y), mad(LR, R.z, -Lv.z));
     float kpc = saturate(rsqrt(mad(e.z, e.z, mad(e.x, e.x, e.y * e.y))) * s70);
@@ -21,6 +26,18 @@
     lo_.df = dI * lutv;
     lo_.gate = dI;
     lo_.invls = il2;
+#ifdef TL_SHEEN
+    // fuzz: the sphere's point nearest the view ray (0x3020-0x3098)
+    lo_.fa = dI * lut2.y;
+    if (fz) {
+        float dv = mad(-Vr.z, Lv.z, mad(-Vr.x, Lv.x, -Vr.y * Lv.y));
+        float3 ef = float3(mad(dv, -Vr.x, -Lv.x), mad(dv, -Vr.y, -Lv.y), mad(dv, -Vr.z, -Lv.z));
+        float kf = saturate(rsqrt(mad(ef.z, ef.z, mad(ef.x, ef.x, ef.y * ef.y))) * s70);
+        float3 f = float3(mad(kf, ef.x, Lv.x), mad(kf, ef.y, Lv.y), mad(kf, ef.z, Lv.z));
+        const float3 lf = f * rsqrt(mad(f.z, f.z, mad(f.x, f.x, f.y * f.y)));
+        lo_.vdlf = mad(-Vr.z, lf.z, mad(-Vr.x, lf.x, -Vr.y * lf.y));
+    }
+#endif
     if (texA != 0u) {
         TextureCube<float4> tx = ResourceDescriptorHeap[title_slot(texA)];
         lo_.ta = tx.SampleLevel(s_clamp_lin, float3(bBn, cTn, dDn), 0).xyz;
