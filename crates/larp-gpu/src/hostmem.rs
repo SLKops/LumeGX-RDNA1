@@ -167,6 +167,9 @@ static HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static IN_HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Objects that took no private data, so are not counted (said once).
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
+/// Committed resources on the card of 64 KiB or more, and the bytes this driver adds
+/// by giving each a multiple of 256 KiB (not in the account).
+static ROUNDED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn add(pool: Pool, place: Place, bytes: u64) {
     BYTES[pool as usize][place as usize].fetch_add(bytes, Ordering::Relaxed);
@@ -188,7 +191,9 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         // SAFETY: a plain query on a live device.
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
-    tag(resource, pool, place_of(heap), bytes);
+    let place = place_of(heap);
+    let round = if place == Place::Card && bytes >= 64 << 10 { bytes.next_multiple_of(256 << 10) - bytes } else { 0 };
+    tag_rounded(resource, pool, place, bytes, round);
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -225,7 +230,15 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
 fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+    tag_rounded(object, pool, place, bytes, 0);
+}
+
+fn tag_rounded(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64, round: u64) {
+    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes, round }));
+    if round > 0 {
+        ROUNDED[0].fetch_add(1, Ordering::Relaxed);
+        ROUNDED[1].fetch_add(round, Ordering::Relaxed);
+    }
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
@@ -251,6 +264,8 @@ struct Tag {
     pool: Pool,
     place: Place,
     bytes: u64,
+    /// [`ROUNDED`]'s bytes for it.
+    round: u64,
 }
 
 #[repr(C)]
@@ -294,6 +309,10 @@ impl Tag {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            if tag.round > 0 {
+                ROUNDED[0].fetch_sub(1, Ordering::Relaxed);
+                ROUNDED[1].fetch_sub(tag.round, Ordering::Relaxed);
+            }
         }
         left
     }
@@ -432,12 +451,15 @@ fn card_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         .join(", ");
     tracing::info!(
         "card memory{}: the card's own {} MB in use of a budget of {} MB; the PC's shared with the card {} MB in use; \
-         the layer's account on the card {} MB, largest: {pools}{}",
+         the layer's account on the card {} MB, largest: {pools}; committed of 64 KiB or more {}, rounded to 256 KiB \
+         steps about {} MB more{}",
         if passed { ", as its use passes the budget" } else { "" },
         mb(own[1]),
         mb(own[0]),
         mb(shared[1]),
         mb(a.total(Place::Card)),
+        ROUNDED[0].load(Ordering::Relaxed),
+        mb(ROUNDED[1].load(Ordering::Relaxed)),
         crate::poolheap::earlier_alive().map_or(String::new(), |s| format!("; {s}")),
     );
 }
