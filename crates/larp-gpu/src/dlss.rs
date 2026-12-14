@@ -1335,6 +1335,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         ran = true;
         // The colour kept for the screen probes' bounce light.
         crate::screenprobes::lit(list, state, color);
+        crate::cardzones::own(list, "layer: the upscaler's evaluation");
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
