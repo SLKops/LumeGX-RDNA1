@@ -35,9 +35,8 @@
 //! run appends what the files lack; creations are told apart by the key a
 //! title pipeline has across runs (`make::key_of`: the title's bytes can
 //! differ in their padding). The creating thread only puts its record
-//! aside ([`note`]); the files are read and written by whoever saves
-//! ([`save`]: the blobs' writer, and the end). A run's first save reads the files whole
-//! and works out every record's key, on the saving thread. A file's
+//! aside. The startup pass also builds the writer's index. If a save
+//! wins the race or no preload runs, the writer builds it instead. A file's
 //! reading ends at the first record that does not read (one a kill cut
 //! short), and the next append writes over it.
 
@@ -168,7 +167,7 @@ struct Noted {
     keys: HashSet<String>,
     fresh: Vec<(String, Vec<u8>)>,
     shaders: HashSet<String>,
-    fresh_shaders: Vec<(String, Vec<u8>)>,
+    fresh_shaders: Vec<Arc<Shader>>,
     quads: HashSet<String>,
     fresh_quads: Vec<String>,
     drawn: HashSet<String>,
@@ -189,11 +188,13 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
     }
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.get_or_insert_with(Noted::default);
-    if noted.keys.insert(key.to_owned()) {
+    if !noted.keys.contains(key) {
+        noted.keys.insert(key.to_owned());
         noted.fresh.push((key.to_owned(), record.body()));
         for s in shaders {
-            if noted.shaders.insert(s.hash.clone()) {
-                noted.fresh_shaders.push((s.hash.clone(), s.container.clone()));
+            if !noted.shaders.contains(&s.hash) {
+                noted.shaders.insert(s.hash.clone());
+                noted.fresh_shaders.push(Arc::clone(s));
             }
         }
     }
@@ -268,21 +269,31 @@ static DISK: Mutex<Option<Disk>> = Mutex::new(None);
 
 /// Writes `bodies`, each behind its length, at `whole` of the file at
 /// `path` (behind `tag` in a new file); the file's length then.
-fn append(path: &Path, whole: u64, tag: &[u8; 8], bodies: &[(String, Vec<u8>)]) -> std::io::Result<u64> {
-    let mut out = Vec::new();
-    if whole == 0 {
-        out.extend_from_slice(tag);
-    }
-    for (_, body) in bodies {
-        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        out.extend_from_slice(body);
-    }
+fn append<'a>(
+    path: &Path,
+    whole: u64,
+    tag: &[u8; 8],
+    bodies: impl Iterator<Item = &'a [u8]>,
+) -> std::io::Result<u64> {
     let mut file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
     file.set_len(whole)?;
     file.seek(SeekFrom::End(0))?;
-    file.write_all(&out)?;
-    file.sync_data()?;
-    Ok(whole + out.len() as u64)
+    // A cold cache can contain hundreds of MB. Stream the existing bytes
+    // instead of collecting a second complete file in the writer.
+    let mut out = std::io::BufWriter::with_capacity(256 * 1024, file);
+    let mut end = whole;
+    if whole == 0 {
+        out.write_all(tag)?;
+        end += tag.len() as u64;
+    }
+    for body in bodies {
+        out.write_all(&(body.len() as u32).to_le_bytes())?;
+        out.write_all(body)?;
+        end += 4 + body.len() as u64;
+    }
+    out.flush()?;
+    out.get_ref().sync_data()?;
+    Ok(end)
 }
 
 /// Appends what was put aside and the files lack: the containers first,
@@ -329,7 +340,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             dispatched: dispatched(),
         }
     });
-    let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|(hash, _)| !disk.shaders.contains(hash)).collect();
+    let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&s.hash)).collect();
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
     // Each pipeline once a run (`note_drawn`), listed already or not: its
@@ -339,7 +350,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     let put_back =
         |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>, new_dispatched: Vec<String>| {
             if let Some(noted) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
+                noted.fresh_shaders.extend::<Vec<Arc<Shader>>>(new_shaders);
                 noted.fresh.extend::<Vec<_>>(new);
                 noted.fresh_quads.extend(new_quads);
                 noted.fresh_drawn.extend(new_drawn);
@@ -347,10 +358,15 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             }
         };
     if !new_shaders.is_empty() {
-        match append(&dir.join(SHADERS_FILE), disk.shaders_whole, SHADERS_TAG, &new_shaders) {
+        match append(
+            &dir.join(SHADERS_FILE),
+            disk.shaders_whole,
+            SHADERS_TAG,
+            new_shaders.iter().map(|s| s.container.as_slice()),
+        ) {
             Ok(whole) => {
                 disk.shaders_whole = whole;
-                disk.shaders.extend(new_shaders.into_iter().map(|(hash, _)| hash));
+                disk.shaders.extend(new_shaders.into_iter().map(|s| s.hash.clone()));
             }
             Err(e) => {
                 put_back(new_shaders, new, new_quads, new_drawn, new_dispatched);
@@ -359,7 +375,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     }
     if !new.is_empty() {
-        match append(&dir.join(FILE), disk.whole, TAG, &new) {
+        match append(&dir.join(FILE), disk.whole, TAG, new.iter().map(|(_, body)| body.as_slice())) {
             Ok(whole) => disk.whole = whole,
             Err(e) => {
                 put_back(Vec::new(), new, new_quads, new_drawn, new_dispatched);
@@ -464,15 +480,15 @@ pub(crate) fn container_bytes() -> Vec<u8> {
 
 /// The listed thread owns this index. Many recipes name the same shader: a
 /// repeat should neither hash its bytes again nor contend with live creations.
-pub(crate) struct ListedShaders<'a>(HashMap<String, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>);
+pub(crate) struct ListedShaders<'a>(HashMap<String, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>, u64);
 
 impl<'a> ListedShaders<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
         let mut entries = HashMap::new();
-        visit_shaders(bytes, |full, container| {
+        let whole = visit_shaders(bytes, |full, container| {
             entries.insert(full.to_hex()[..16].to_owned(), (full, container, None));
         });
-        Self(entries)
+        Self(entries, whole)
     }
 
     pub(crate) fn resolve(&mut self, stage: &'static str, short: &str) -> Option<Arc<Shader>> {
@@ -689,11 +705,37 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
     (records, whole as u64)
 }
 
-/// Every creation the file holds; empty with no cache
-/// folder or no file.
-pub(crate) fn list() -> Vec<Listed> {
-    let Some(dir) = super::blobs::dir() else { return Vec::new() };
-    parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
+/// Reuse the shader hashes and pipeline keys already needed by the listed
+/// thread. Never replace the writer's offsets if a save has run meanwhile.
+pub(crate) fn preload(bytes: &[u8]) -> (Vec<Listed>, ListedShaders<'_>, HashSet<String>) {
+    let stored = ListedShaders::new(bytes);
+    let mut targets = HashSet::new();
+    let Some(dir) = super::blobs::dir() else { return (Vec::new(), stored, targets) };
+    let Ok(records) = std::fs::read(dir.join(FILE)) else { return (Vec::new(), stored, targets) };
+    let (list, whole) = parse(&records);
+    drop(records);
+    let quads = quads();
+    let mut keys = HashSet::with_capacity(list.len());
+    for listed in &list {
+        let key = listed.key();
+        if quads.contains(&key) && let Some(g) = listed.graphics() {
+            targets.insert(g.target_set());
+        }
+        keys.insert(key);
+    }
+    // A missing/unreadable shader file must be retried by the writer.
+    if stored.1 != 0 && whole != 0 && let Ok(mut disk) = DISK.try_lock() && disk.is_none() {
+        *disk = Some(Disk {
+            keys,
+            whole,
+            shaders: stored.0.keys().cloned().collect(),
+            shaders_whole: stored.1,
+            quads,
+            drawn_rewritten: false,
+            dispatched: dispatched(),
+        });
+    }
+    (list, stored, targets)
 }
 
 #[cfg(test)]
@@ -774,6 +816,37 @@ mod tests {
         a.sort();
         b.sort();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn streamed_cache_replaces_torn_tail_and_keeps_large_records() {
+        let dir = std::env::temp_dir().join(format!("larp-cache-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join(SHADERS_FILE);
+        let first = b"first shader".as_slice();
+        let large = vec![0x45; 300 * 1024];
+        let end = append(&file, 0, SHADERS_TAG, [first, &large].into_iter()).unwrap();
+        let mut expected = SHADERS_TAG.to_vec();
+        for body in [first, &large] {
+            expected.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            expected.extend_from_slice(body);
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), expected);
+        assert_eq!(end, expected.len() as u64);
+        std::fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(&[255; 19]).unwrap();
+        let bytes = std::fs::read(&file).unwrap();
+        let index = ListedShaders::new(&bytes);
+        assert_eq!(index.1, end);
+        assert_eq!(index.0.len(), 2);
+        let last = b"last".as_slice();
+        let new_end = append(&file, index.1, SHADERS_TAG, std::iter::once(last)).unwrap();
+        expected.extend_from_slice(&(last.len() as u32).to_le_bytes());
+        expected.extend_from_slice(last);
+        assert_eq!(new_end, expected.len() as u64);
+        assert_eq!(std::fs::read(&file).unwrap(), expected);
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

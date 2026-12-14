@@ -82,7 +82,8 @@ fn asked() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
     *ASKED.get_or_init(|| match std::env::var("LARP_BIND_HEAD").unwrap_or_default().trim() {
         "old" => false,
-        "new" | "" => DEFAULT_FAST,
+        "new" => true,
+        "" => DEFAULT_FAST,
         other => {
             tracing::warn!("LARP_BIND_HEAD={other} is neither old nor new; the default is used");
             DEFAULT_FAST
@@ -123,7 +124,7 @@ pub(crate) fn window() {
         return;
     }
     let state = fast();
-    tracing::info!("bind head window: {}", if state { "new" } else { "old" });
+    tracing::info!("bind head window: {} alternate={}", if state { "new" } else { "old" }, alternate().unwrap_or(0));
     let Some(n) = alternate() else { return };
     // The window just ended counts; after `n` of them the path changes for the next.
     if WINDOWS.fetch_add(1, Relaxed) + 1 >= n {

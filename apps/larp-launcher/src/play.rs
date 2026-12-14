@@ -37,6 +37,16 @@ pub fn dlss_runs(layer: Option<&Layer>) -> bool {
     has_dlss(layer) || helixsr_dll(layer).is_some()
 }
 
+/// Start a fresh install on the reference profile. An existing file, even
+/// a partial one, is a user's choice. F10 changes still sync at startup.
+pub fn load_settings(path: &Path, layer: Option<&Layer>) -> Settings {
+    let mut s = Settings::load(path);
+    if !path.is_file() {
+        s.apply_16gb(dlss_runs(layer));
+    }
+    s
+}
+
 pub fn has_xess(layer: Option<&Layer>) -> bool {
     layer.is_some_and(|l| l.bin.join("xess").join("libxess_fg.dll").is_file() && l.bin.join("xess").join("libxell.dll").is_file())
 }
@@ -130,6 +140,9 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
         file.push(("frame_generation", "off".into()));
     }
     file.push(("exposure", exposure(s.get("exposure"))));
+    if matches!(s.get("world_lod"), "0.5" | "default") {
+        file.push(("lod_scale", s.get("world_lod").into()));
+    }
     file.push(("texture_detail", s.get("texture_detail").into()));
     file.push(("first_person", s.get("first_person").into()));
     // The F10 menu keeps its own switch in the same file and applies it over LARP_MNK: the
@@ -259,6 +272,9 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
     if let Some(v) = get(&file, "frame_rate").filter(|v| matches!(*v, "30" | "40" | "60")) {
         put(s, "frame_rate", v.to_owned());
     }
+    if s.get("world_lod") != "keep" && let Some(v) = get(&file, "lod_scale") {
+        put(s, "world_lod", if matches!(v, "0.5" | "default") { v } else { "keep" }.to_owned());
+    }
     match (get(&file, "upscaler"), get(&file, "upscaler_mode")) {
         (Some(up @ ("fsr" | "dlss")), Some(mode)) if mode_of(&format!("x {mode}"), "x ").is_some() => {
             put(s, "upscaler", format!("{up} {mode}"));
@@ -379,6 +395,7 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     };
     let bin = &layer.bin;
     set(&mut e, "LARP_GAME_DIR", s.get("game_dir").trim().to_owned());
+    set(&mut e, "LARP_SKIP_INTRO", if s.on("skip_intro") { "1" } else { "0" }.into());
     set(&mut e, "LARP_DATA_DIR", layer.home.join("data").display().to_string());
     set(&mut e, "LARP_CACHE_DIR", layer.home.join("cache").display().to_string());
     if let Some(r) = &layer.replace {
@@ -480,11 +497,25 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if matches!(s.get("mesh_batch"), "64" | "128") {
         set(&mut e, "LARP_MESH_RECORDS_BATCH", s.get("mesh_batch").into());
     }
+    if s.on("cpu_reuse") {
+        set(&mut e, "LARP_MESH_REUSE_ARGS", "1".into());
+        set(&mut e, "LARP_MESH_SKIP_BINDS", "1".into());
+    }
+    if s.on("mesh_defer") {
+        set(&mut e, "LARP_MESH_DEFER_PIPELINE", "1".into());
+    }
+    if s.on("interior_light") {
+        set(&mut e, "LARP_AMBIENT_DAYLIGHT", "1".into());
+        set(&mut e, "LARP_AMBIENT_ROOMS", "1".into());
+    }
+    if s.get("cpu_workers") == "5" {
+        set(&mut e, "LARP_SUBRENDER_WORKERS", "5".into());
+    }
     for piece in s.get("extra").split(';') {
         let Some((name, value)) = piece.split_once('=') else { continue };
         let name = name.trim();
         let ok = name.len() > 5
-            && name[..5].eq_ignore_ascii_case("LARP_")
+            && name.as_bytes()[..5].eq_ignore_ascii_case(b"LARP_")
             && name[5..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
         if ok {
             set(&mut e, &name.to_ascii_uppercase(), value.trim().to_owned());
@@ -543,7 +574,7 @@ pub fn share(layer: &Layer, game_dir: &str, file: &Path, export: bool, lang: &st
     // The files PLAY's run uses.
     cmd.env("LARP_DATA_DIR", &data).env("LARP_CONTROLS_INI", controls_ini(layer));
     let out = cmd.output().map_err(|e| Some(format!("{}: {e}", layer.exe.display())))?;
-    let last = |bytes: &[u8]| String::from_utf8_lossy(bytes).lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or_default().to_owned();
+    let last = |bytes: &[u8]| String::from_utf8_lossy(bytes).lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default().to_owned();
     if out.status.success() {
         Ok(last(&out.stdout))
     } else {
@@ -747,6 +778,81 @@ mod tests {
     }
 
     #[test]
+    fn beta_profile_preserves_user_choices_until_applied() {
+        let d = scratch("beta");
+        let layer = layer_in(&d, true, false);
+        let mut s = Settings::default();
+        s.set("upscaler", "dlss quality");
+        s.set("resolution", "1920x1080");
+        assert!(!menu_choices(&s, Some(&layer)).0.iter().any(|(k, _)| *k == "lod_scale"));
+        s.apply_16gb(true);
+        assert_eq!(s.get("upscaler"), "dlss balanced");
+        assert_eq!(s.get("resolution"), "1920x1080");
+        let file = menu_choices(&s, Some(&layer)).0;
+        for pair in [("lod_scale", "0.5"), ("upscaler_mode", "balanced"), ("frame_generation", "off")] {
+            assert!(file.contains(&(pair.0, pair.1.into())));
+        }
+        let env = environment(&s, &layer, true, "");
+        for key in ["LARP_AMBIENT_ROOMS", "LARP_AMBIENT_DAYLIGHT", "LARP_MESH_REUSE_ARGS", "LARP_MESH_SKIP_BINDS"] {
+            assert!(env.contains(&(key.into(), "1".into())));
+        }
+        assert!(env.contains(&("LARP_SUBRENDER_WORKERS".into(), "5".into())));
+        assert!(!env.iter().any(|(k, v)| k.contains("ALTERNATE") || v == "alternate"));
+        assert!(env.contains(&("LARP_MESH_DEFER_PIPELINE".into(), "1".into())));
+        s.set("mesh_defer", "off");
+        assert!(!environment(&s, &layer, true, "").iter().any(|(k, _)| k == "LARP_MESH_DEFER_PIPELINE"));
+        s.set("cpu_reuse", "off");
+        s.set("interior_light", "off");
+        assert!(!environment(&s, &layer, true, "").iter().any(|(k, _)| k.starts_with("LARP_AMBIENT") || k == "LARP_MESH_REUSE_ARGS" || k == "LARP_MESH_SKIP_BINDS"));
+    }
+
+    #[test]
+    fn new_install_and_one_click_use_the_same_reference_settings() {
+        let d = scratch("beta2");
+        let layer = layer_in(&d, true, false);
+        let ini = d.join("launcher.ini");
+        let fresh = load_settings(&ini, Some(&layer));
+        assert_eq!(fresh.get("upscaler"), "fsr balanced");
+        let hx = layer.bin.join("helixsr");
+        std::fs::create_dir_all(&hx).unwrap();
+        std::fs::write(hx.join("helixsr.dll"), b"x").unwrap();
+        let reference = load_settings(&ini, Some(&layer));
+        assert_eq!(reference.get("upscaler"), "dlss balanced");
+        std::fs::write(&ini, "stream_budget = 3000\nframe_generation = fsr 2x\nmesh_defer = off\n").unwrap();
+        let mut existing = load_settings(&ini, Some(&layer));
+        assert_eq!(existing.get("stream_budget"), "3000");
+        assert_eq!(existing.get("frame_generation"), "fsr 2x");
+        assert!(!existing.on("mesh_defer"));
+        existing.apply_16gb(dlss_runs(Some(&layer)));
+        assert_eq!(existing, reference);
+        let file = menu_choices(&reference, Some(&layer)).0;
+        for (key, value) in [("upscaler", "dlss"), ("upscaler_mode", "balanced"), ("frame_generation", "off"),
+            ("texture_detail", "1 level down"), ("frame_rate", "30"), ("lod_scale", "0.5"),
+            ("upscaler_sharpening", "0.6"), ("borderless", "on")] {
+            assert!(file.contains(&(key, value.into())), "{key}");
+        }
+        let env = environment(&reference, &layer, true, "");
+        assert!(env.contains(&("LARP_PIPELINE_HOLD".into(), "all".into())));
+        assert!(env.contains(&("LARP_SUBRENDER_WORKERS".into(), "5".into())));
+        assert!(arguments(&reference).ends_with(&["--stream-budget".into(), "2500".into()]));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn upgrade_from_107_enables_indoor_light_but_respects_an_explicit_opt_out() {
+        let d = scratch("lighting-upgrade");
+        let layer = layer_in(&d, true, false);
+        for (ini, enabled) in [("exposure = 0\nstream_budget = 3000\n", true), ("interior_light = off\n", false)] {
+            let s = Settings::parse(ini);
+            let env = environment(&s, &layer, true, "");
+            for key in ["LARP_AMBIENT_ROOMS", "LARP_AMBIENT_DAYLIGHT"] {
+                assert_eq!(env.contains(&(key.into(), "1".into())), enabled);
+            }
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
     fn four_storage_workers_on_five_to_eight_logical_processors() {
         assert_eq!(storage_workers(8), Some(4));
         assert_eq!(storage_workers(5), Some(4));
@@ -754,6 +860,31 @@ mod tests {
         assert_eq!(storage_workers(4), None);
         assert_eq!(storage_workers(12), None);
         assert_eq!(storage_workers(0), None);
+    }
+
+    #[test]
+    fn intro_defaults_off_and_respects_user_overrides() {
+        let dir = scratch("skip-intro");
+        let layer = layer_in(&dir, false, false);
+        let mut s = Settings::default();
+        assert!(!s.on("skip_intro"));
+        for files_written in [false, true] {
+            for (setting, extra, expected) in [
+                ("off", "", "0"), ("on", "", "1"),
+                ("on", "LARP_SKIP_INTRO=0", "0"),
+                ("off", "LARP_SKIP_INTRO=1", "1"),
+                ("on", "ABCDé=0; LARP_SKIP_INTRO=0", "0"),
+            ] {
+                s.set("skip_intro", setting);
+                s.set("extra", extra);
+                let env = environment(&s, &layer, files_written, "20261214-000000");
+                let values: Vec<_> = env.iter().filter(|(k, _)| k == "LARP_SKIP_INTRO").map(|(_, v)| v.as_str()).collect();
+                assert_eq!(values, vec![expected]);
+            }
+        }
+        s.save(&dir.join("launcher.ini")).unwrap();
+        assert!(Settings::load(&dir.join("launcher.ini")).on("skip_intro"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

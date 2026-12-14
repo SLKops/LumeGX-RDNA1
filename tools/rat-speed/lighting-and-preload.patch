@@ -1,0 +1,246 @@
+--- a/apps/larp/src/hooks.rs
++++ b/apps/larp/src/hooks.rs
+@@ -15,9 +15,9 @@
+ static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+ 
+ /// Installs the native fence wait on the supported retail build unless disabled via LARP_OPT_FENCE_WAIT=0.
+ pub fn fence_wait(blake3_hex: &str, base: usize) {
+-    if !larp_hle::opt_fence_wait() {
++    if !larp_gpu::opt_fence_wait() {
+         return;
+     }
+     let Some(hook) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.fence_wait) else {
+         tracing::debug!("hook: fence wait is unavailable for this build");
+@@ -102,9 +102,9 @@
+     }
+     loop {
+         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
+         let woken = unsafe {
+-            larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, FENCE_WAIT_TIMEOUT_MS)
++            larp_gpu::fence::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, FENCE_WAIT_TIMEOUT_MS)
+         };
+         observed = value.load(Ordering::Acquire);
+         if observed == u64::MAX {
+             return fallback();
+--- a/crates/larp-gpu/src/ambient.rs
++++ b/crates/larp-gpu/src/ambient.rs
+@@ -558,8 +558,9 @@
+ /// title has the plane readable for it, so the mask is made behind its
+ /// dispatch ([`dispatched`]). Each texture of another size or format whose
+ /// plane is read is said once (up to 16), with whether it is taken.
+ pub(crate) fn stencil_read(copy: &std::sync::Arc<HostTexture>, format: u32) {
++    if crate::screenprobes::fast() { return crate::ambient_probes::stencil_read(copy, format); }
+     let format = crate::resource::pc_format(format);
+     if !matches!(format, 22 | 47) || !interior_on() || GIVEN_UP.get().is_some() {
+         return;
+     }
+@@ -646,8 +647,9 @@
+ }
+ 
+ /// For the window's title: the fill and the misses' scale while sweeping.
+ pub(crate) fn title() -> String {
++    if crate::screenprobes::fast() { return crate::ambient_probes::title(); }
+     let mut t = String::new();
+     if sweeping() {
+         t += &format!(" | ambient {}", fill());
+     }
+@@ -668,8 +670,9 @@
+ 
+ /// The stage of program `hash` has its views bound now (`crate::draw`);
+ /// `None` when that is over.
+ pub(crate) fn binding(hash: Option<&str>) {
++    if crate::screenprobes::fast() { return crate::ambient_probes::binding(hash); }
+     if !on() && !reflections_cleared() && !probe_sweeping() {
+         return;
+     }
+     if hash.is_some() {
+@@ -708,8 +711,9 @@
+ 
+ /// A view of `copy` is bound (`crate::draw` `readable`): `unordered`, an
+ /// unordered access view. Kept if it is one the pass works on.
+ pub(crate) fn seen(copy: &std::sync::Arc<HostTexture>, unordered: bool) {
++    if crate::screenprobes::fast() { return crate::ambient_probes::seen(copy, unordered); }
+     let now = CURRENT.get();
+     if now == NONE {
+         return;
+     }
+@@ -772,8 +776,9 @@
+ /// A dispatch of program `hash` was recorded into `list` (`crate::draw`):
+ /// behind the first in a frame that reads the scene's stencil plane, the
+ /// interior mask; behind the one that writes the scene's colour, the fill.
+ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: &str) {
++    if crate::screenprobes::fast() { return crate::ambient_probes::dispatched(list, state, hash); }
+     if READS_STENCIL.replace(false) && GIVEN_UP.get().is_none() {
+         make_mask(list, state);
+     }
+     if probe_sweeping() && PROBES.contains(&hash) && GIVEN_UP.get().is_none() {
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -4932,9 +4932,9 @@
+             return;
+         }
+         // Replaced by our own clears (`crate::ambient::replaced`).
+         if let Some(stage) = p.stages.first()
+-            && crate::ambient::replaced(&stage.shader.hash)
++            && crate::screenprobes::fast() && crate::ambient_probes::replaced(&stage.shader.hash)
+         {
+             crate::ambient::dispatched(list, self, &stage.shader.hash);
+             return;
+         }
+@@ -8253,9 +8253,9 @@
+         if vertices == 3
+             && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+             && p.room_mark
+         {
+-            crate::ambient::room_marked(self.stencil.unwrap_or(0) & 8 != 0);
++            if crate::screenprobes::fast() { crate::ambient_probes::room_marked(self.stencil.unwrap_or(0) & 8 != 0); }
+         }
+         // A pipeline with the rectangle geometry stage draws the title's
+         // vertices as they are; any other gets its rectangles expanded.
+         let rects = self.topology == RECTANGLES && !self.completes_rects();
+@@ -9174,9 +9174,9 @@
+             // A shader that cannot store to buffers leaves the range as
+             // the title has it: nothing to find afterwards.
+             if STORES.get() {
+                 shadow.gpu_writes(list, address, len);
+-                crate::ambient::seen_buffer(&shadow, address, len, crate::descriptor::host::buffer_view_format(view));
++                if crate::screenprobes::fast() { crate::ambient_probes::seen_buffer(&shadow, address, len, crate::descriptor::host::buffer_view_format(view)); }
+             } else {
+                 #[cfg(feature = "diagnostics")]
+                 {
+                     crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
+@@ -9230,9 +9230,9 @@
+                 // A view of a depth texture's stencil plane: the interior
+                 // mask's source (by the view's format).
+                 if let Some(desc) = title_view {
+                     crate::ambient::stencil_read(copy, desc[0]);
+-                    crate::ambient::depth_read(copy, desc[0]);
++                    if crate::screenprobes::fast() { crate::ambient_probes::depth_read(copy, desc[0]); }
+                 }
+                 // Read through a view in another format by a command that
+                 // also writes it (`CS_ScreenProbes_PrefilterRadianceMips`):
+                 // the command's use of it is the write, as the console
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -121,8 +121,9 @@
+ mod shader_manifest;
+ pub mod shader_replace;
+ pub mod sharpen;
+ mod ambient;
++mod ambient_probes;
+ mod screenprobes;
+ mod exposure;
+ mod postsweep;
+ mod census;
+--- a/crates/larp-gpu/src/screenprobes.rs
++++ b/crates/larp-gpu/src/screenprobes.rs
+@@ -86,9 +86,9 @@
+ /// Whether the probes' rays are left out and our pass writes for their filters.
+ pub(crate) fn fast() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+     *ON.get_or_init(|| {
+-        let kept = std::env::var("LARP_SCREEN_PROBES").is_ok_and(|v| v.trim().eq_ignore_ascii_case("title"));
++        let kept = std::env::var("LARP_SCREEN_PROBES").map_or(true, |v| !v.trim().eq_ignore_ascii_case("fast"));
+         let on = !kept && !larp_shader::emit::host_ray_queries();
+         if on {
+             tracing::info!(
+                 trace = trace(),
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -1946,14 +1946,75 @@
+ /// alone in flight; with it left out the fault was gone. Left out there unless
+ /// `LARP_DECAL_CUT=1` (the decals it cuts are not drawn).
+ const DECAL_CUT: &str = "3e28ebd6128bd351";
+ 
++/// The fog's local-light raymarch (`CS_GatherRaymarchedLocalLightsClassified*`). It only adds lamp
++/// glow to the fog, which we couldn't see a difference from, and costs about 4.3 ms a frame on an
++/// RX 5700 XT. `LARP_FOG_LOCAL_LIGHTS=1` keeps it.
++fn fog_local_lights_left_out(shaders: &[Arc<Shader>]) -> bool {
++    const NAME: &str = "CS_GatherRaymarchedLocalLightsClassified";
++    static SKIP: OnceLock<bool> = OnceLock::new();
++    *SKIP.get_or_init(|| std::env::var("LARP_FOG_LOCAL_LIGHTS").is_ok_and(|v| v.trim() == "0"))
++        && shaders.iter().any(|s| s.stage == "compute" && entry_name(&s.container).is_some_and(|n| n.contains(NAME)))
++}
++
++/// The screen probes' ray work on a card without ray queries. Every probe ray misses there and
++/// brings back sky light, which also leaks into rooms. The temporal resolve is replaced by clears
++/// (`crate::ambient::probe_rays_off`). `LARP_SCREEN_PROBE_RAYS=1` keeps them.
++fn probe_rays_left_out(shaders: &[Arc<Shader>]) -> bool {
++    const RAYS: [&str; 10] = [
++        "CS_ScreenProbes_ActivateRays",
++        "CS_ScreenProbes_EvaluateRayRequests",
++        "CS_ScreenProbes_TraceRays",
++        "CS_ScreenProbes_GenerateShaderBins",
++        "CS_ScreenProbe_RayMiss",
++        "CS_ScreenProbes_Inject",
++        "CS_ScreenProbes_RadianceSpatialFilter",
++        "CS_ScreenProbes_ResponsivenessSpatialFilter",
++        "CS_ScreenProbes_PrefilterRadianceMips",
++        "CS_FinalGather_0_",
++    ];
++    crate::screenprobes::fast() && crate::ambient_probes::probe_rays_off()
++        && shaders.iter().any(|s| {
++            s.stage == "compute" && entry_name(&s.container).is_some_and(|n| RAYS.iter().any(|p| n.starts_with(p)))
++        })
++}
++
++/// The screen probes' ray programs when our pass writes what the probes' filters wrote
++/// (`crate::screenprobes`; `LARP_SCREEN_PROBES=title` keeps them).
++fn screen_probe_rays_left_out(shaders: &[Arc<Shader>]) -> bool {
++    crate::screenprobes::fast()
++        && shaders.iter().any(|s| {
++            s.stage == "compute"
++                && entry_name(&s.container).is_some_and(|n| crate::screenprobes::LEFT_OUT.iter().any(|p| n.starts_with(p)))
++        })
++}
++
+ fn decal_cut_left_out(shaders: &[Arc<Shader>]) -> bool {
+     static KEEP: OnceLock<bool> = OnceLock::new();
+     if *KEEP.get_or_init(|| std::env::var_os("LARP_DECAL_CUT").is_some_and(|v| v == "1")) {
+         return false;
+     }
+     shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(DECAL_CUT)) && super::mesh_records_on()
++}
++
++/// The stencil prepass of a mirror's reflection, `MS_VS_TransformD_PositionOnly` with
++/// `PS_Prepass_StencilCulling`: on a host that runs mesh programs as records (no mesh shaders:
++/// AMD RDNA 1, `super::mesh_records_on`) its batched compute pass reads at addresses no memory
++/// holds and the device is removed: a player's RX 5700 at a trailer in the first mission (issue
++/// 11), the RX 5700 XT entering Jason's bathroom (2026-12-11: four removals, reproduced; not
++/// card memory, a heap slot reused early, a texture read as a buffer, the roots or the card's
++/// lag behind the title). Left out there unless `LARP_MIRROR_PREPASS=1` (what the prepass marks
++/// in the mirror's stencil is not drawn; nothing was seen missing).
++const MIRROR_PREPASS: &str = "95a773fcf109943d";
++
++fn mirror_prepass_left_out(shaders: &[Arc<Shader>]) -> bool {
++    static KEEP: OnceLock<bool> = OnceLock::new();
++    if *KEEP.get_or_init(|| std::env::var_os("LARP_MIRROR_PREPASS").is_some_and(|v| v == "1")) {
++        return false;
++    }
++    super::mesh_records_on()
++        && shaders.iter().any(|s| s.stage == "mesh" && s.hash.eq_ignore_ascii_case(MIRROR_PREPASS))
+ }
+ 
+ /// Whether the mesh programs an earlier run on this PC lost the device at, run as records, are
+ /// left out (`LARP_RECORDS_LEARNED`: unset or anything but `0`/`off`).
+@@ -2233,8 +2294,20 @@
+         return Some("its mesh program's name holds a part LARP_LEAVE_OUT_NAMED names");
+     }
+     if amd_glass_left_out(shaders) {
+         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
++    }
++    if mirror_prepass_left_out(shaders) {
++        return Some("mirror stencil prepass on a host without mesh shaders: its records' page fault (LARP_MIRROR_PREPASS=1 keeps it)");
++    }
++    if probe_rays_left_out(shaders) {
++        return Some("screen probe rays on a card without ray tracing: they all miss (LARP_SCREEN_PROBE_RAYS=1 keeps them)");
++    }
++    if screen_probe_rays_left_out(shaders) {
++        return Some("screen probe rays on a card without ray tracing: our pass writes their filters' outputs (LARP_SCREEN_PROBES=title keeps them)");
++    }
++    if fog_local_lights_left_out(shaders) {
++        return Some("the fog's local lights: 4.3 ms a frame for lamp glow in the fog (LARP_FOG_LOCAL_LIGHTS=1 keeps it)");
+     }
+     if decal_cut_left_out(shaders) {
+         return Some("decal cut on a host without mesh shaders: its page fault (LARP_DECAL_CUT=1 keeps it)");
+     }

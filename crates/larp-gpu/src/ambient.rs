@@ -1,6 +1,6 @@
 //! An ambient fill on a host without ray tracing: the light the title's
 //! global illumination would have bounced into what the sun does not reach,
-//! as a constant, times each pixel's colour.
+//! estimated from the surfaces in view, times each pixel's colour.
 //!
 //! The title's indirect light comes from rays (its screen probes, primary
 //! probes and irradiance cache trace them through its structures). On a
@@ -42,6 +42,12 @@
 //! it, opened over it in rooms the sun lights through a window: any fill
 //! blew such a room out white, none left it dark but for the sun's patch
 //! (play49, RX 5700 XT).
+//!
+//! A sunlit surface with a valid G-buffer colour can dominate that mean.
+//! The same samples also give us a logarithmic mean. Where the arithmetic
+//! mean exceeds twice that estimate, roll it off towards three times the
+//! estimate. Only the bounced light is metered this way. No history is
+//! carried across rooms, camera cuts or resolution changes.
 //!
 //! A share of the light in view alone left a room without light wherever
 //! the camera held no lit surface (the user's house, RX 5700 XT, 1.0.3): the
@@ -113,10 +119,10 @@ const MISS_SWEEP: [f32; 4] = [0.0, 0.25, 0.5, 1.0];
 /// title's exposure down) the user picked 0.1 (play63)
 /// (`LARP_AMBIENT_FILL_SWEEP` to pick one by eye).
 const DEFAULT_FILL: f32 = 0.1;
-/// The fill's floor as shown on the screen with the title's exposure as far
-/// open as it goes (linear, before the tone curve, times the pixel's colour
-/// squared) where `LARP_AMBIENT_FLOOR` asks for no other.
-const DEFAULT_FLOOR: f32 = 0.1;
+/// A little more light in deep shade when bright outliers no longer light
+/// the whole room. An explicit floor (including zero) wins in either mode.
+const DEFAULT_FLOOR: f32 = 0.15;
+const LEGACY_FLOOR: f32 = 0.1;
 /// The floors a sweep steps through (`LARP_AMBIENT_FLOOR_SWEEP=1`).
 const FLOOR_SWEEP: [f32; 5] = [0.0, 0.05, 0.1, 0.2, 0.4];
 /// The occlusion's power where `LARP_AMBIENT_AO` asks for no other.
@@ -127,8 +133,9 @@ const SWEEP_SECONDS: u64 = 4;
 
 /// 8 by 8 pixels to a group.
 const BLOCK: u32 = 8;
-/// Views in our heap, used as a ring: a pass writes three.
-const VIEWS: u32 = 99;
+/// Three SRVs and one UAV per slot, also for the mask and clear passes.
+const STRIDE: u32 = 4;
+const VIEWS: u32 = 33 * STRIDE;
 
 /// The stencil bits the title marks a pixel inside a room with, where
 /// `LARP_RT_INTERIOR_BITS` names no others: bit 3 (Old Wolf v0.3.3,
@@ -196,6 +203,7 @@ fn probe_step() -> Option<usize> {
 static SCENE: Mutex<Option<Weak<HostTexture>>> = Mutex::new(None);
 static ALBEDO: Mutex<Option<Weak<HostTexture>>> = Mutex::new(None);
 static BENT: Mutex<Option<Weak<HostTexture>>> = Mutex::new(None);
+static DEPTH: Mutex<Option<Weak<HostTexture>>> = Mutex::new(None);
 static REFLECTIONS: Mutex<Option<Weak<HostTexture>>> = Mutex::new(None);
 /// The scene's depth-stencil texture, the largest whose stencil plane a
 /// program reads, and the format the title viewed that plane in
@@ -250,6 +258,18 @@ fn floor_sweeping() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_AMBIENT_FLOOR_SWEEP").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `LARP_AMBIENT_ADAPTIVE=0` restores the arithmetic mean and the old floor.
+fn adaptive() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_AMBIENT_ADAPTIVE").is_ok_and(|v| v.trim() == "0"))
+}
+
+pub(crate) fn uses_default_fill() -> bool {
+    adaptive() && !sweeping() && !floor_sweeping() && asked().is_none()
+        && std::env::var_os("LARP_AMBIENT_AO").is_none()
+        && std::env::var_os("LARP_AMBIENT_FLOOR").is_none()
+}
+
 /// The fill's floor now, as shown on the screen (`LARP_AMBIENT_FLOOR`, the
 /// sweep, or [`DEFAULT_FLOOR`]; 0: none).
 fn floor() -> f32 {
@@ -264,7 +284,7 @@ fn floor() -> f32 {
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|f| f.is_finite() && *f >= 0.0)
-            .unwrap_or(DEFAULT_FLOOR)
+            .unwrap_or(if adaptive() { DEFAULT_FLOOR } else { LEGACY_FLOOR })
     })
 }
 
@@ -273,6 +293,122 @@ fn floor() -> f32 {
 /// must not make a floor of light).
 fn floor_at_ceiling(floor: f32, upper: f32) -> f32 {
     floor * (-upper.clamp(0.0, 6.0)).exp2()
+}
+
+/// The last two root constants of AVERAGE. Keep the logarithmic reference
+/// independent of the floor, including during a sweep through zero.
+fn meter_levels(floor: f32, upper: f32, adaptive: bool) -> (f32, f32) {
+    let unit = floor_at_ceiling(1.0, upper);
+    (floor * unit, if adaptive { unit } else { 0.0 })
+}
+
+/// Keep the normal scene floor while the cap is above the room's measured
+/// exposure. Below it, compensate each further EV with twice the fill,
+/// up to the daylight cap. Retain the meter's log reference.
+fn daylight_levels(upper: f32) -> (f32, f32) {
+    let normal = floor_at_ceiling(DEFAULT_FLOOR, 3.0);
+    let ev = upper.clamp(crate::exposure::DAYLIGHT_CAP, 3.0);
+    let low = normal.max(0.44 * (crate::exposure::DAYLIGHT_CAP - ev).exp2());
+    let power = DEFAULT_AO_POWER - 0.25 * (low - normal) / (0.44 - normal);
+    (low, power)
+}
+
+/// Fade in local lighting only as the daylight preset takes over the fill.
+fn local_weight(upper: f32, strength: f32) -> f32 {
+    let t = ((-upper - 2.5) / (-crate::exposure::DAYLIGHT_CAP - 2.5)).clamp(0.0, 1.0);
+    strength * t * t * (3.0 - 2.0 * t)
+}
+
+pub(crate) fn daylight_weight() -> f32 {
+    if crate::exposure::daylight() {
+        local_weight(crate::exposure::upper(), local_strength())
+    } else {
+        0.0
+    }
+}
+
+/// The optional room fallback only raises reflected light on nearby surfaces.
+/// It never changes the title's exposure. Keep explicit tuning and the
+/// starting house's calibrated daylight path in control.
+fn rooms() -> f32 {
+    static MODE: OnceLock<f32> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_AMBIENT_ROOMS").as_deref().map(str::trim) {
+            Ok("1") => 1.0,
+            Ok("show") => -1.0,
+            _ => return 0.0,
+        };
+        if !crate::exposure::daylight() {
+            tracing::warn!("ambient rooms: requires the daylight preset and default exposure and ambient settings");
+            return 0.0;
+        }
+        mode
+    })
+}
+
+fn room_weight(mode: f32, upper: f32) -> f32 {
+    if !upper.is_finite() {
+        return 0.0;
+    }
+    // The daylight floor and local lighting take over near -2.5 EV.
+    let t = ((upper + 2.5) / 2.5).clamp(0.0, 1.0);
+    mode * t * t * (3.0 - 2.0 * t)
+}
+
+fn usable_depth(d: &D3D12_RESOURCE_DESC, width: u64, height: u32) -> bool {
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.Format == DXGI_FORMAT_R32G8X24_TYPELESS
+        && d.DepthOrArraySize == 1 && d.SampleDesc.Count == 1
+        && d.Width == width && d.Height == height
+        && d.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 == 0
+}
+
+fn local_strength() -> f32 {
+    static VALUE: OnceLock<f32> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("LARP_AMBIENT_LOCAL")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| (0.0..=1.0).contains(v))
+            .unwrap_or(1.0)
+    })
+}
+
+fn contact_strength() -> f32 {
+    static VALUE: OnceLock<f32> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("LARP_AMBIENT_CONTACT")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| (0.0..=1.0).contains(v))
+            .unwrap_or(0.55)
+    })
+}
+
+fn glow_strength() -> f32 {
+    static VALUE: OnceLock<f32> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("LARP_AMBIENT_GLOW")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| (0.0..=2.0).contains(v))
+            .unwrap_or(1.0)
+    })
+}
+
+fn reflection_strength() -> f32 {
+    static VALUE: OnceLock<f32> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        // Never layer two opaque reflection paths on the same surface.
+        if std::env::var("LARP_SSR").is_ok_and(|v| v.trim() == "1") {
+            return 0.0;
+        }
+        std::env::var("LARP_AMBIENT_REFLECTION")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| (0.0..=1.0).contains(v))
+            .unwrap_or(0.65)
+    })
 }
 
 /// The power the occlusion is raised to (`LARP_AMBIENT_AO`; 0: none).
@@ -588,6 +724,9 @@ pub(crate) fn seen(copy: &std::sync::Arc<HostTexture>, unordered: bool) {
     let slot = match (now, unordered, format) {
         (IS_COMBINE, true, DXGI_FORMAT_R16G16B16A16_FLOAT) => &SCENE,
         (IS_GATHER, false, DXGI_FORMAT_R8G8B8A8_TYPELESS) => &ALBEDO,
+        // The full-resolution depth-stencil shared by both lighting passes.
+        // Gather also reads a separate D24 surface. Do not take that one.
+        (IS_COMBINE | IS_GATHER, false, DXGI_FORMAT_R32G8X24_TYPELESS) => &DEPTH,
         (IS_BENT_CONES, true, DXGI_FORMAT_R10G10B10A2_TYPELESS | DXGI_FORMAT_R10G10B10A2_UNORM) => &BENT,
         (IS_RAY_MISS, true, DXGI_FORMAT_R11G11B10_FLOAT) => &REFLECTIONS,
         _ => return,
@@ -612,7 +751,9 @@ pub(crate) fn seen(copy: &std::sync::Arc<HostTexture>, unordered: bool) {
     // SAFETY: a live resource.
     let d = unsafe { copy.texture.GetDesc() };
     tracing::info!(
-        what = if now == IS_BENT_CONES {
+        what = if std::ptr::eq(slot, &DEPTH) {
+            "the scene's depth"
+        } else if now == IS_BENT_CONES {
             "the bent cones"
         } else if now == IS_RAY_MISS {
             "the reflections' colour"
@@ -682,11 +823,43 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: 
         let bd = unsafe { b.texture.GetDesc() };
         (bd.Width, bd.Height) == (sd.Width, sd.Height)
     });
-    let power = if bent.is_some() { ao_power() } else { 0.0 };
+    let upper = crate::exposure::upper();
+    let floor = floor();
+    let (mut ceiling, reference) = meter_levels(floor, upper, adaptive());
+    let mut power = ao_power();
+    let mut local = 0.0;
+    if crate::exposure::daylight() && upper < 3.0 {
+        (ceiling, power) = daylight_levels(upper);
+        local = local_weight(upper, local_strength());
+    }
+    if bent.is_none() {
+        power = 0.0;
+    }
     let Some(host) = crate::host::host() else { return };
     let Some(pass) = pass(&host.device) else { return };
     let (width, height) = (sd.Width as u32, sd.Height);
-    let slot = (PASSES.fetch_add(1, Relaxed) % u64::from(VIEWS / 3)) as u32 * 3;
+    let mut room = room_weight(rooms(), upper);
+    let depth = if room != 0.0 || (local > 0.0 && contact_strength() > 0.0) {
+        upgrade(&DEPTH).filter(|tex| {
+            // SAFETY: the upgraded texture is held through command recording.
+            let d = unsafe { tex.texture.GetDesc() };
+            usable_depth(&d, sd.Width, sd.Height)
+        })
+    } else {
+        None
+    };
+    if room != 0.0 {
+        if depth.is_some() {
+            static FIRST_ROOM: std::sync::Once = std::sync::Once::new();
+            FIRST_ROOM.call_once(|| tracing::info!(width, height, show = room < 0.0,
+                "ambient rooms: GPU metering enabled, per-pixel weight varies (LARP_AMBIENT_ROOMS)"));
+        } else {
+            static NO_DEPTH: std::sync::Once = std::sync::Once::new();
+            NO_DEPTH.call_once(|| tracing::info!("ambient rooms: no matching depth, skipping room fill for this pass"));
+            room = 0.0;
+        }
+    }
+    let slot = (PASSES.fetch_add(1, Relaxed) % u64::from(VIEWS / STRIDE)) as u32 * STRIDE;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -702,9 +875,13 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: 
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
     };
     let bent_read = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R10G10B10A2_UNORM, ..read };
-    let floor = floor();
-    let ceiling = floor_at_ceiling(floor, crate::exposure::upper());
-    let constants = [fill.to_bits(), width, height, power.to_bits(), ceiling.to_bits()];
+    let contact = if depth.is_some() { local * contact_strength() } else { 0.0 };
+    let glow = local * glow_strength();
+    let reflection = if contact > 0.0 { local * reflection_strength() } else { 0.0 };
+    let constants = [
+        fill.to_bits(), width, height, power.to_bits(), ceiling.to_bits(), reference.to_bits(),
+        local.to_bits(), contact.to_bits(), glow.to_bits(), room.to_bits(), reflection.to_bits(),
+    ];
     // The title's pass wrote the scene's colour as unordered access: its
     // writes before ours, ours before what follows.
     let barrier = |before: D3D12_BARRIER_SYNC, after: D3D12_BARRIER_SYNC| D3D12_GLOBAL_BARRIER {
@@ -715,7 +892,7 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: 
     };
     let into = barrier(D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
     let out = barrier(D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING);
-    // The mean written before the fill reads it.
+    // Finish metering before the fill reads the result.
     let between = barrier(D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
     let group = |g: &D3D12_GLOBAL_BARRIER| D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_GLOBAL,
@@ -733,15 +910,20 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: 
             Some(b) => host.device.CreateShaderResourceView(&b.texture, Some(&bent_read), cpu(1)),
             None => host.device.CreateShaderResourceView(&albedo.texture, Some(&read), cpu(1)),
         }
-        host.device.CreateUnorderedAccessView(&scene.texture, None::<&ID3D12Resource>, Some(&write), cpu(2));
+        if let Some(z) = &depth {
+            let view = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, ..read };
+            host.device.CreateShaderResourceView(&z.texture, Some(&view), cpu(2));
+        } else {
+            host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&NULL_TEXTURE), cpu(2));
+        }
+        host.device.CreateUnorderedAccessView(&scene.texture, None::<&ID3D12Resource>, Some(&write), cpu(3));
         list7.Barrier(&[group(&into)]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
-        l.SetPipelineState(&pass.pipeline);
         l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
         l.SetComputeRootUnorderedAccessView(2, pass.level.GetGPUVirtualAddress());
-        // The surfaces' mean light, then the fill that reads it.
+        // Meter the scene once, then apply the result to shadows.
         l.SetPipelineState(&pass.average);
         l.Dispatch(1, 1, 1);
         list7.Barrier(&[group(&between)]);
@@ -750,23 +932,38 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: 
         list7.Barrier(&[group(&out)]);
     }
     list.keep(&scene.texture);
+    if let Some(z) = &depth {
+        list.keep(&z.texture);
+    }
+    if contact > 0.0 {
+        static FIRST_CONTACT: std::sync::Once = std::sync::Once::new();
+        FIRST_CONTACT.call_once(|| tracing::info!(width, height, "ambient fill: depth contact shadows active (LARP_AMBIENT_CONTACT)"));
+    }
+    if reflection > 0.0 {
+        static FIRST_REFLECTION: std::sync::Once = std::sync::Once::new();
+        FIRST_REFLECTION.call_once(|| tracing::info!(width, height, reflection, glow,
+            "ambient fill: reflected highlights active (LARP_AMBIENT_REFLECTION)"));
+    }
     list.keep(&albedo.texture);
     if let Some(b) = &bent {
         list.keep(&b.texture);
     }
     state.after_foreign(list);
-    if PASSES.load(Relaxed) == 1 {
+    // Mask and reflection passes share the descriptor ring and can run first.
+    static FIRST_FILL: std::sync::Once = std::sync::Once::new();
+    FIRST_FILL.call_once(|| {
         tracing::info!(
             size = format_args!("{width}x{height}"),
             fill,
             floor,
             floor_in_scene_units = ceiling,
+            adaptive = adaptive(),
             occlusion_power = power,
             sweep = sweeping(),
             "ambient fill: the scene's colour gets the G-buffer's colour times the fill behind CS_ApplyCombinedDeferred \
              (LARP_AMBIENT_FILL)"
         );
-    }
+    });
 }
 
 /// Whether the reflections' colour is cleared behind its filter each frame
@@ -905,7 +1102,7 @@ fn scale_pass(
         mask_words(stencil_width),
         0,
     ];
-    let slot = (PASSES.fetch_add(1, Relaxed) % u64::from(VIEWS / 3)) as u32 * 3;
+    let slot = (PASSES.fetch_add(1, Relaxed) % u64::from(VIEWS / STRIDE)) as u32 * STRIDE;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: format,
@@ -924,7 +1121,8 @@ fn scale_pass(
         host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&NULL_TEXTURE), cpu(0));
         // The mask's view, or a null one of its kind.
         host.device.CreateShaderResourceView(mask, Some(&MASK_READ), cpu(1));
-        host.device.CreateUnorderedAccessView(&target.texture, None::<&ID3D12Resource>, Some(&write), cpu(2));
+        host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&NULL_TEXTURE), cpu(2));
+        host.device.CreateUnorderedAccessView(&target.texture, None::<&ID3D12Resource>, Some(&write), cpu(3));
         list7.Barrier(&[barrier_group(&into)]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
@@ -1041,7 +1239,7 @@ fn make_mask(list: &HostList, state: &mut crate::draw::State) {
         },
     };
     let constants = [interior_bits(), width, height, words, rows, 0, 0, 0];
-    let slot = (PASSES.fetch_add(1, Relaxed) % u64::from(VIEWS / 3)) as u32 * 3;
+    let slot = (PASSES.fetch_add(1, Relaxed) % u64::from(VIEWS / STRIDE)) as u32 * STRIDE;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let into = our_barrier(D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
     let out = our_barrier(D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING);
@@ -1054,7 +1252,8 @@ fn make_mask(list: &HostList, state: &mut crate::draw::State) {
     unsafe {
         host.device.CreateShaderResourceView(&stencil.texture, Some(&read), cpu(0));
         host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&NULL_TEXTURE), cpu(1));
-        host.device.CreateUnorderedAccessView(mask, None::<&ID3D12Resource>, Some(&write), cpu(2));
+        host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&NULL_TEXTURE), cpu(2));
+        host.device.CreateUnorderedAccessView(mask, None::<&ID3D12Resource>, Some(&write), cpu(3));
         list7.Barrier(&[barrier_group(&into)]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
@@ -1083,86 +1282,412 @@ const SOURCE: &str = r"
 RWTexture2D<float4> scene : register(u0);
 Texture2D<float4> albedo : register(t0);
 Texture2D<float4> bent : register(t1);
+Texture2D<float> depth : register(t2);
 RWByteAddressBuffer level : register(u1);
-cbuffer C : register(b0) { float factor; uint width; uint height; float power; float low; };
+cbuffer C : register(b0) {
+    float factor; uint width; uint height; float power;
+    float low; float reference; float localWeight; float contactWeight;
+    float glow; float roomMode; float reflection;
+};
+// Reversed device depth is affine over a flat surface. Opposite slopes
+// cancel even on an inclined floor. Ignore sky and distant silhouettes.
+float horizonPair(int2 p, int2 offset, float z, float scale) {
+    int2 hi = int2(width, height) - 1;
+    float2 taps = float2(depth[clamp(p + offset, 0, hi)], depth[clamp(p - offset, 0, hi)]);
+    float2 delta = taps / z - 1.0;
+    float2 slope = delta * scale;
+    float2 horizon = slope * rsqrt(1.0 + slope * slope);
+    float2 weight = saturate(1.25 - abs(delta) * 6.0);
+    // Do not create a dark border at the edge of the viewport.
+    float occ = saturate((horizon.x + horizon.y - 0.06) * min(weight.x, weight.y));
+    return any(p < abs(offset)) || any(p + abs(offset) > hi) ? 0.0 : occ;
+}
+// Use the one-sided gradient least affected by a depth discontinuity.
+float3 surfaceNormal(int2 p) {
+    int2 hi = int2(width, height) - 1;
+    float z = max(depth[p], 0.00001);
+    float2 a = float2(depth[min(p + int2(1,0), hi)], depth[min(p + int2(0,1), hi)]) - z;
+    float2 b = z - float2(depth[max(p - int2(1,0), 0)], depth[max(p - int2(0,1), 0)]);
+    float2 slope = float2(abs(a.x) < abs(b.x) ? a.x : b.x, abs(a.y) < abs(b.y) ? a.y : b.y);
+    return normalize(float3(-slope * (0.75 * height / z), 1.0));
+}
+float contacts(int2 p) {
+    float raw = depth[p];
+    float z = max(raw, 0.00001);
+    float sum = 0.0;
+    [unroll] for (int ring = 0; ring < 3; ++ring) {
+        float radius = ring == 0 ? 0.0055 : (ring == 1 ? 0.021 : 0.052);
+        int r = max(1, (int)round(height * radius));
+        int d = max(1, (int)round(0.7071 * r));
+        float s = 0.75 * height / r;
+        float t = 0.53 * height / d;
+        float a = horizonPair(p, int2(r, 0), z, s) + horizonPair(p, int2(0, r), z, s);
+        a += horizonPair(p, int2(d, d), z, t) + horizonPair(p, int2(d, -d), z, t);
+        sum += a * (ring == 0 ? 0.15 : (ring == 1 ? 0.11 : 0.075));
+    }
+    // Preserve a penumbra in tight creases instead of saturating to an ink line.
+    return raw > 0.00001 && raw <= 1.0 ? 1.0 - contactWeight * (1.0 - exp2(-2.3 * sum)) : 1.0;
+}
+// Trace a short fan toward the visible daylight. Reversed device depth
+// increases toward the eye. Fade distant silhouettes and the ray ends.
+float castShadow(int2 p, float3 key) {
+    float raw = depth[p];
+    float z = max(raw, 0.00001);
+    float2 dir = normalize(key.xy);
+    float2 spread = float2(-dir.y, dir.x) * 0.16;
+    float3 blocked = 0.0;
+    float slope = key.z / (length(key.xy) * 0.75 * height);
+    // The endpoint at t = 1 has zero weight for all three rays.
+    [unroll] for (int i = 1; i < 12; ++i) {
+        float t = i / 12.0;
+        float distancePx = max(1.0, height * (0.028 + 0.088 * t) * t);
+        float ray = 1.0 + distancePx * slope;
+        [unroll] for (int j = 0; j < 3; ++j) {
+            int2 q = p + int2(round((dir + (j - 1) * spread) * distancePx));
+            // Out-of-range texture loads return zero (unoccluded).
+            float gap = depth.Load(int3(q, 0)) / z - ray;
+            float hit = smoothstep(0.002, 0.009, gap) * (1.0 - smoothstep(0.065, 0.20, gap));
+            blocked[j] = max(blocked[j], hit * (1.0 - t * t));
+        }
+    }
+    return raw > 0.00001 && raw <= 1.0 ? dot(blocked, float3(0.25, 0.50, 0.25)) : 0.0;
+}
+// Interpolate the blurred HDR highlights stored beyond the daylight grid.
+float gridAt(float2 pixel, uint base) {
+    float2 uv = (float2(pixel) + 0.5) / float2(width, height);
+    float2 p = clamp(uv * float2(64, 36) - 0.5, 0.0, float2(63, 35));
+    uint2 cell = min(uint2(p), uint2(62, 34));
+    float2 f = p - cell;
+    uint addr = base + (cell.y * 64 + cell.x) * 4;
+    float2 row = lerp(asfloat(level.Load2(addr)), asfloat(level.Load2(addr + 256)), f.y);
+    return lerp(row.x, row.y, f.x);
+}
+// Approximate the camera focal length as in surfaceNormal. Project a
+// reflected view ray into screen space. Reciprocal depth is linear along
+// that line. Only use the immutable metering snapshot, never a nearby UAV
+// pixel which another group could already have modified.
+float reflectedLight(int2 p, float3 n) {
+    float2 size = float2(width, height);
+    float focal = 0.75 * height;
+    float2 xy = (float2(p) + 0.5 - 0.5 * size) / focal;
+    float3 view = normalize(float3(xy, -1.0));
+    float cosine = saturate(-dot(view, n));
+    float3 ray = reflect(view, n);
+    float2 direction = ray.xy + xy * ray.z;
+    float z = depth[p];
+    float visibility = 0.0;
+    float2 hit = float2(p);
+    int steps = z > 0.00001 && z <= 1.0 && cosine > 0.02 ? 12 : 0;
+    [loop] for (int i = 1; i <= steps; ++i) {
+        float t = 0.025 * i + 0.004 * i * i;
+        float2 q = p + direction * (focal * t);
+        float expected = z * (1.0 + ray.z * t);
+        if (any(q < 0.0) || any(q >= size - 1.0) || expected < 0.00001) break;
+        float delta = depth[int2(q + 0.5)] / expected - 1.0;
+        if (delta > 0.002) {
+            float2 edge = min(q, size - q) / size;
+            visibility = saturate(18.0 * min(edge.x, edge.y)) *
+                         (1.0 - smoothstep(0.09, 0.32, delta)) * (1.0 - t * t);
+            hit = q;
+            break;
+        }
+    }
+    float grazing = 1.0 - cosine;
+    return gridAt(hit, 256 + 64 * 36 * 4) * visibility * (0.065 + 0.26 * grazing * grazing);
+}
+// The metering dispatch leaves four rows of eight floats after the fill.
+float windowLight(uint2 pixel) {
+    float2 p = clamp((float2(pixel) + 0.5) * float2(8, 4) / float2(width, height) - 0.5,
+                     0.0, float2(7, 3));
+    uint2 cell = min(uint2(p), uint2(6, 2));
+    float2 f = p - cell;
+    uint addr = 4 + (cell.y * 8 + cell.x) * 4;
+    float2 row = lerp(asfloat(level.Load2(addr)), asfloat(level.Load2(addr + 32)), f.y);
+    return lerp(row.x, row.y, f.x);
+}
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= width || id.y >= height) return;
-    // The fill: the factor times the mean light of the surfaces in view
-    // ([`AVERAGE`]), as the light a room bounces follows what comes in, times
-    // 1 / (1 - their mean colour): a white room bounces it again and again
-    // (a white bathroom stayed dark where a green kitchen was right).
-    float mean_colour = min(asfloat(level.Load(4)), 0.8);
-    float fill = factor * asfloat(level.Load(0)) / (1.0 - mean_colour);
-    // Its floor: what shows as the floor asked for with the title's exposure
-    // as far open as it goes, and as less the further it closes.
-    if (!(fill >= low)) fill = low;
+    float fill = asfloat(level.Load(0));
     if (!(fill > 0.0)) return;
     float3 a = albedo[id.xy].rgb;
     float ao = 1.0;
-    if (power > 0.0)
-        ao = pow(saturate(length(bent[id.xy].rgb * 2.0 - 1.0)), power);
+    float3 cone = 0.0;
+    // Some checkerboard cone tiles contain stale data. With depth available
+    // fade them out early and light the actual surface instead.
+    float geometric = contactWeight > 0.0 ? saturate(localWeight * 2.0) : 0.0;
+    if (power > 0.0 && geometric < 1.0) {
+        cone = bent[id.xy].rgb * 2.0 - 1.0;
+        ao = lerp(pow(saturate(length(cone)), power), 1.0, geometric);
+    }
     float4 c = scene[id.xy];
     // Into the shadows only: a pixel already as bright as the fill gets
     // less of it, one twice as bright none (the sun's patches, the window,
     // the light the title has stay as it made them).
     float lit = dot(c.rgb, float3(0.2126, 0.7152, 0.0722));
-    float into = saturate(1.0 - lit / (2.0 * fill));
-    c.rgb += a * a * (fill * ao * into);
+    float marker = 0.0;
+    if (roomMode != 0.0) {
+        // The window grid supplies direction, never an exposure multiplier.
+        // Exclude the sky, distant scenery through doors and already lit pixels.
+        float weight = asfloat(level.Load(136));
+        if (weight > 0.0 && lit >= 0.0 && lit < 0.16 && max(a.r, max(a.g, a.b)) >= 0.02) {
+            float z = depth[id.xy];
+            float nearSurface = (z > 0.0 && z <= 1.0) ? smoothstep(0.001, 0.006, z) : 0.0;
+            weight *= nearSurface * (1.0 - smoothstep(0.015, 0.16, lit));
+            if (roomMode < 0.0) {
+                marker = weight;
+            } else {
+                // A bounded floor in scene units. Do not couple the -8 EV
+                // daylight preset's much stronger fill to normal auto exposure.
+                float target = 0.05 + 0.08 * windowLight(id.xy);
+                fill = lerp(fill, max(fill, target), weight);
+                ao = lerp(ao, max(ao, 0.55), weight);
+            }
+        }
+    }
+    // Let the original lighting retain its gradients. A dark material needs
+    // much less incident light than a white wall to leave the fill regime.
+    float reflectance = dot(a * a, float3(0.2126, 0.7152, 0.0722));
+    float original = saturate(1.0 - lit / (2.0 * fill));
+    float response = exp2(-max(lit, 0.0) / (fill * (0.10 + reflectance)));
+    float into = original * lerp(1.0, response, localWeight);
+    float3 bounce = a * a * (fill * ao * into);
+    float specular = 0.0;
+    if (localWeight > 0.0) {
+        // A broad skylight lobe and a warmer, weaker return from below.
+        // Use the bent vector directly so the key softens in creases.
+        float facing = clamp(dot(cone, float3(-0.46, 0.32, 0.83)), -1.0, 1.0);
+        if (geometric > 0.0) {
+            float3 n = surfaceNormal(int2(id.xy));
+            if (reflection > 0.0 && -n.y > 0.65 && into > 0.0 && reflectance > 0.005) {
+                specular = reflection * smoothstep(0.65, 0.95, -n.y) * reflectedLight(int2(id.xy), n);
+            }
+            float3 key = normalize(float3(asfloat(level.Load(132)), -0.82, 0.24));
+            float incidence = dot(n, key);
+            facing = lerp(facing, incidence - 0.32, geometric);
+            if (into > 0.0 && incidence > 0.0) {
+                float shadow = castShadow(int2(id.xy), key);
+                bounce *= 1.0 - contactWeight * shadow * smoothstep(0.0, 0.75, incidence);
+            }
+        }
+        float open = saturate(0.5 + 0.5 * facing);
+        float3 tint = lerp(float3(1.11, 0.96, 0.83), float3(0.99, 1.01, 1.06), open);
+        float light = windowLight(id.xy);
+        float shape = (0.54 + 0.68 * open) * (0.46 + 1.18 * light);
+        // Recover diffuse detail in enclosed views without boosting glass,
+        // bloom or the original light. The meter fades this out near openings.
+        shape *= 1.0 + 1.35 * asfloat(level.Load(140));
+        shape *= 0.72 + 0.28 * ao;
+        bounce *= lerp(1.0, tint * shape, localWeight);
+        // Compress HDR peaks after metering so windows still drive the halo.
+        c.rgb /= 1.0 + localWeight * 0.26 * max(lit - 1.5, 0.0);
+    }
+    if (contactWeight > 0.0 && into > 0.0) {
+        float visibility = contacts(int2(id.xy));
+        bounce *= visibility;
+        specular *= visibility;
+    }
+    c.rgb += bounce;
+    c.rgb += (0.72 + 0.28 * a) * (specular * fill * into);
+    if (glow > 0.0)
+        c.rgb += float3(1.0, 0.91, 0.76) * (glow * gridAt(id.xy, 256) * into);
+    if (marker > 0.0)
+        c.rgb = lerp(c.rgb, float3(0.0, 0.5, 0.0), marker);
     scene[id.xy] = c;
 }
 ";
 
-/// The mean light of the surfaces in view, for the fill ([`SOURCE`]): one
-/// group, its threads on a grid of the scene's colour every 8 texels, the
-/// texels whose G-buffer colour is black left out (the sky, the window's
-/// view, what the G-buffer does not hold), and any not finite. Written as a
-/// float at byte 0 of `u1` (0 with nothing counted), and their mean colour
-/// (luminance of the colour squared) at byte 4.
+/// One group samples every eighth texel in each axis. Omit black G-buffer
+/// colours (sky, missing surfaces) and invalid luminance. Write the final
+/// shadow fill to byte 0 of `u1` once for the whole image.
 const AVERAGE: &str = r"
 RWTexture2D<float4> scene : register(u0);
 Texture2D<float4> albedo : register(t0);
+Texture2D<float> depth : register(t2);
 RWByteAddressBuffer level : register(u1);
-cbuffer C : register(b0) { float factor; uint width; uint height; float power; };
+cbuffer C : register(b0) {
+    float factor; uint width; uint height; float power;
+    float low; float reference; float localWeight; float contactWeight;
+    float glow; float roomMode; float reflection;
+};
+// 9 KiB of shared storage. The original HDR image is still immutable
+// here. Finish filtering before the next dispatch writes any shadows.
+groupshared float highlights[2304];
+groupshared float horizontal[2304];
+float brightTap(float2 p) {
+    uint2 q = min(uint2(p * float2(width, height) / float2(64, 36)), uint2(width - 1, height - 1));
+    float y = dot(scene[q].rgb, float3(0.2126, 0.7152, 0.0722));
+    return y > 1.5 && y < 65504.0 ? saturate((y - 1.5) / (y + 6.0)) : 0.0;
+}
+float highlight(int2 p) {
+    p = clamp(p, int2(0, 0), int2(63, 35));
+    return highlights[p.y * 64 + p.x];
+}
+groupshared uint energy[32];
+groupshared uint samples[32];
+groupshared float field[32];
 groupshared float sums[256];
+groupshared float logs[256];
 groupshared float colours[256];
 groupshared float counts[256];
+// Dark, nearby material across the image and nearby material above the
+// horizon. A dark road alone should not light the whole street.
+groupshared float2 enclosure[256];
 [numthreads(16, 16, 1)]
 void main(uint3 t : SV_GroupThreadID)
 {
     uint i = t.y * 16 + t.x;
+    if (glow > 0.0 || reflection > 0.0) {
+        [loop] for (uint j = i; j < 2304; j += 256) {
+            float2 p = float2(j % 64, j / 64);
+            highlights[j] = 0.25 * (brightTap(p + float2(0.25, 0.25)) + brightTap(p + float2(0.75, 0.25))
+                + brightTap(p + float2(0.25, 0.75)) + brightTap(p + float2(0.75, 0.75)));
+            if (reflection > 0.0) level.Store(256 + (64 * 36 + j) * 4, asuint(highlights[j]));
+        }
+    }
+    if (glow > 0.0) {
+        GroupMemoryBarrierWithGroupSync();
+        // The triangular 5x5 kernel is separable. Keep the original samples
+        // for the lens streak and share the intermediate rows within the group.
+        [loop] for (uint k = i; k < 2304; k += 256) {
+            int2 p = int2(k % 64, k / 64);
+            float row = 0.0;
+            [unroll] for (int u = -2; u <= 2; ++u)
+                row += highlight(p + int2(u, 0)) * (3 - abs(u));
+            horizontal[k] = row;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        [loop] for (uint k0 = i; k0 < 2304; k0 += 256) {
+            int2 p = int2(k0 % 64, k0 / 64);
+            float halo = 0.0;
+            [unroll] for (int v = -2; v <= 2; ++v)
+                halo += horizontal[clamp(p.y + v, 0, 35) * 64 + p.x] * (3 - abs(v));
+            // A short horizontal streak for the hottest sources only.
+            float streak = 0.0;
+            [unroll] for (int k1 = 1; k1 <= 6; ++k1) {
+                float2 pair = float2(highlight(p + int2(k1, 0)), highlight(p - int2(k1, 0)));
+                streak += dot(smoothstep(0.36, 0.94, pair), float2(1, 1)) * (7 - k1);
+            }
+            level.Store(256 + k0 * 4, asuint(halo * (0.105 / 81.0) + streak * (0.043 / 42.0)));
+        }
+    }
+    bool grid = localWeight > 0.0 || roomMode != 0.0;
+    if (grid) {
+        if (i < 32) {
+            energy[i] = 0;
+            samples[i] = 0;
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
     float s = 0.0;
+    float log_sum = 0.0;
     float r = 0.0;
     float n = 0.0;
+    float2 enclosed = 0.0;
     for (uint y = t.y * 8 + 4; y < height; y += 128) {
         for (uint x = t.x * 8 + 4; x < width; x += 128) {
             float3 a = albedo[uint2(x, y)].rgb;
-            if (max(a.r, max(a.g, a.b)) < 0.02) continue;
             float lit = dot(scene[uint2(x, y)].rgb, float3(0.2126, 0.7152, 0.0722));
-            // Not finite, or a texel the title wrote no light into: out.
+            // Black is a valid shadow. Exclude negative or non-finite light.
             if (!(lit >= 0.0 && lit < 65504.0)) continue;
+            if (grid) {
+                // Include openings in the spatial estimate only. Limit each
+                // tap so that a single hot pixel cannot light its whole tile.
+                uint tile = (y * 4 / height) * 8 + x * 8 / width;
+                InterlockedAdd(energy[tile], (uint)(256.0 * lit / (lit + 0.5)));
+                InterlockedAdd(samples[tile], 1);
+            }
+            if (max(a.r, max(a.g, a.b)) < 0.02) continue;
+            if (roomMode != 0.0) {
+                float z = depth[uint2(x, y)];
+                float nearby = (z > 0.0 && z <= 1.0) ? smoothstep(0.001, 0.006, z) : 0.0;
+                enclosed.x += nearby * (1.0 - smoothstep(0.015, 0.16, lit));
+                if (y < height / 3) enclosed.y += nearby;
+            }
             s += lit;
+            if (reference > 0.0) log_sum += log2(1.0 + lit / reference);
             // The colour squared, near enough to linear (as the fill takes it).
             r += dot(a * a, float3(0.2126, 0.7152, 0.0722));
             n += 1.0;
         }
     }
     sums[i] = s;
+    logs[i] = log_sum;
     colours[i] = r;
     counts[i] = n;
+    if (roomMode != 0.0) enclosure[i] = enclosed;
     GroupMemoryBarrierWithGroupSync();
+    if (grid) {
+        if (i < 32) {
+            float e = float(energy[i]) / (256.0 * max(1u, samples[i]));
+            field[i] = e / (e + 0.065);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        // Weighted horizontal position of strong lights above the floor.
+        // Byte 132 follows the 32 light cells and precedes the glow grid.
+        if (i == 0) {
+            float moment = -0.34;
+            float mass = 0.75;
+            float strongest = 0.0;
+            [unroll] for (uint j = 0; j < 24; ++j) {
+                strongest = max(strongest, field[j]);
+                float w = max(field[j] - 0.25, 0.0);
+                w *= w * (1.0 - 0.25 * (j / 8));
+                moment += w * ((float(j % 8) - 3.5) / 3.5);
+                mass += w;
+            }
+            level.Store(132, asuint(clamp(1.45 * moment / mass, -0.9, 0.9)));
+            // Byte 136 belongs to room mode. A bright tile in the upper
+            // three rows is enough to preserve the normal doorway exposure.
+            level.Store(140, asuint(1.0 - smoothstep(0.12, 0.64, strongest)));
+        }
+        if (i < 32) {
+            uint left = i % 8 == 0 ? i : i - 1;
+            uint right = i % 8 == 7 ? i : i + 1;
+            uint up = i < 8 ? i : i - 8;
+            uint down = i >= 24 ? i : i + 8;
+            float blurred = 0.5 * field[i] + 0.125 * (field[left] + field[right] + field[up] + field[down]);
+            level.Store(4 + 4 * i, asuint(blurred));
+        }
+    }
     for (uint k = 128; k > 0; k >>= 1) {
         if (i < k) {
             sums[i] += sums[i + k];
+            logs[i] += logs[i + k];
             colours[i] += colours[i + k];
             counts[i] += counts[i + k];
+            if (roomMode != 0.0) enclosure[i] += enclosure[i + k];
         }
         GroupMemoryBarrierWithGroupSync();
     }
     if (i == 0) {
-        level.Store(0, asuint(counts[0] > 0.0 ? sums[0] / counts[0] : 0.0));
-        level.Store(4, asuint(counts[0] > 0.0 ? colours[0] / counts[0] : 0.0));
+        float count = max(counts[0], 1.0);
+        float mean = sums[0] / count;
+        if (reference > 0.0) {
+            // The offset in log space keeps black samples meaningful.
+            // Leave ordinary contrast alone. Above twice the typical light
+            // the slope starts at one and falls smoothly towards zero.
+            float typical = max(0.0, exp2(logs[0] / count) - 1.0) * reference;
+            float extra = max(0.0, mean - 2.0 * typical);
+            mean = min(mean, 2.0 * typical + typical * extra / max(typical + extra, 1e-8));
+        }
+        // White rooms bounce light again and again, up to five times.
+        float colour = min(colours[0] / count, 0.8);
+        float fill = factor * mean / (1.0 - colour);
+        level.Store(0, asuint(max(low, fill)));
+        if (roomMode != 0.0) {
+            // Include empty sky in the denominator. The sampling lattice
+            // starts at (4,4) with a stride of eight even on odd sizes.
+            uint columns = (width + 3) / 8;
+            uint total = columns * ((height + 3) / 8);
+            uint top = columns * ((height / 3 + 3) / 8);
+            float dark = enclosure[0].x / max(1u, total);
+            float overhead = enclosure[0].y / max(1u, top);
+            float room = smoothstep(0.40, 0.72, dark) * smoothstep(0.38, 0.76, overhead);
+            // Spare dword between the direction at 132 and the glow at 256.
+            level.Store(136, asuint(abs(roomMode) * room));
+        }
     }
 }
 ";
@@ -1269,7 +1794,7 @@ struct Pass {
     root: ID3D12RootSignature,
     pipeline: ID3D12PipelineState,
     /// [`AVERAGE`]'s, with the same root signature, and the buffer it writes
-    /// the surfaces' mean light into for the fill.
+    /// the metered fill into.
     average: ID3D12PipelineState,
     level: ID3D12Resource,
     /// [`CLEAR_UINT`]'s, with the same root signature.
@@ -1309,12 +1834,11 @@ impl Pass {
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: at,
         };
-        // t0 and t1, then u0.
-        let srvs = D3D12_DESCRIPTOR_RANGE { NumDescriptors: 2, ..range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0) };
-        let ranges = [srvs, range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2)];
+        // t0, t1, t2, then u0.
+        let srvs = D3D12_DESCRIPTOR_RANGE { NumDescriptors: 3, ..range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0) };
+        let ranges = [srvs, range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3)];
         let params = [
-            // Eight: the fill sets four, the scaling and the mask eight.
-            crate::host::root_param_constants(0, 8),
+            crate::host::root_param_constants(0, 11),
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
@@ -1325,7 +1849,7 @@ impl Pass {
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
-            // u1: the surfaces' mean light ([`AVERAGE`]), a buffer of ours.
+            // u1: the metered fill ([`AVERAGE`]), a buffer of ours.
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
@@ -1364,14 +1888,14 @@ impl Pass {
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: average_code.as_ptr().cast(), BytecodeLength: average_code.len() },
                 ..Default::default()
             })?;
-            // The mean's buffer: one float, written and read on the card alone.
+            // Meter, then 64x36 floats each for bloom and reflection sources.
             let mut level: Option<ID3D12Resource> = None;
             device.CreateCommittedResource(
                 &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
                 D3D12_HEAP_FLAG_NONE,
                 &D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                    Width: 256,
+                    Width: 256 + 2 * 64 * 36 * 4,
                     Height: 1,
                     DepthOrArraySize: 1,
                     MipLevels: 1,
@@ -1472,6 +1996,74 @@ mod tests {
         assert_eq!(floor_at_ceiling(0.0, 3.0), 0.0);
         assert_eq!(floor_at_ceiling(0.04, -100.0), 0.04);
         assert_eq!(floor_at_ceiling(0.04, 100.0), floor_at_ceiling(0.04, 6.0));
+    }
+
+    #[test]
+    fn local_light_tracks_the_daylight_preset() {
+        use super::local_weight;
+        assert_eq!(local_weight(3.0, 1.0), 0.0);
+        assert_eq!(local_weight(-2.5, 1.0), 0.0);
+        assert_eq!(local_weight(-5.25, 1.0), 0.5);
+        assert_eq!(local_weight(-8.0, 1.0), 1.0);
+        assert_eq!(local_weight(-7.0, 0.0), 0.0);
+        assert_eq!(local_weight(-12.0, 0.75), 0.75);
+    }
+
+    #[test]
+    fn room_fill_yields_to_daylight_and_preserves_the_debug_sign() {
+        for mode in [-1.0, 0.0, 1.0] {
+            assert_eq!(super::room_weight(mode, 3.0), mode);
+            assert_eq!(super::room_weight(mode, 0.0), mode);
+            assert_eq!(super::room_weight(mode, -1.25), 0.5 * mode);
+            for ev in [-2.5, -5.0, -8.0, f32::NAN, f32::INFINITY] {
+                assert_eq!(super::room_weight(mode, ev), 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn rooms_need_a_matching_readable_depth_plane() {
+        use super::*;
+        let d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R32G8X24_TYPELESS,
+            Width: 1120, Height: 624, DepthOrArraySize: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        assert!(usable_depth(&d, 1120, 624));
+        assert!(!usable_depth(&d, 1280, 720));
+        for bad in [
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..d },
+            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..d },
+            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R24G8_TYPELESS, ..d },
+            D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, ..d },
+            D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 2, Quality: 0 }, ..d },
+        ] {
+            assert!(!usable_depth(&bad, 1120, 624));
+        }
+    }
+
+    #[test]
+    fn daylight_compensates_dimmed_shadows_without_lifting_the_transition() {
+        use super::daylight_levels;
+        for ev in [3.0, 1.0, 0.0, -2.0] {
+            assert_eq!(daylight_levels(ev), (0.01875, 2.0));
+        }
+        assert_eq!(daylight_levels(-6.0).0, 0.11);
+        assert_eq!(daylight_levels(-7.0).0, 0.22);
+        assert_eq!(daylight_levels(-8.0), (0.44, 1.75));
+        assert_eq!(daylight_levels(-12.0), (0.44, 1.75));
+    }
+
+    #[test]
+    fn metering_is_independent_of_the_floor_and_can_be_disabled() {
+        use super::{DEFAULT_FLOOR, LEGACY_FLOOR, meter_levels};
+        assert_eq!(meter_levels(DEFAULT_FLOOR, 3.0, true), (0.01875, 0.125));
+        assert_eq!(meter_levels(0.0, 3.0, true), (0.0, 0.125));
+        assert_eq!(meter_levels(LEGACY_FLOOR, 3.0, false), (0.0125, 0.0));
+        assert_eq!(meter_levels(0.2, 2.0, false), (0.05, 0.0));
+        assert_eq!(meter_levels(0.2, 2.0, true), (0.05, 0.25));
     }
 
     /// A mask row holds every cell of 2 x 2 stencil texels, four to a

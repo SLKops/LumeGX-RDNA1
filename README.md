@@ -251,3 +251,7 @@ into your `Larp\bin\` folder.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
+
+## Créditos
+
+Launcher **LumeGX Vista** por [dgm21](https://github.com/dgm21), do repositório [LumeGX-Vista](https://github.com/dgm21/LumeGX-Vista), GPL-3.0-or-later. Veja `apps/larp-launcher/CREDITS.md`.

@@ -48,7 +48,9 @@ pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
-    made: OnceLock<Option<HostPipeline>>,
+    // Most entries only warm a disk blob. Keep the full host state out of
+    // those entries, but retain a stable address for pipelines used by draws.
+    made: OnceLock<Option<Box<HostPipeline>>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -198,7 +200,7 @@ impl Pending {
         if keep {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            let _ = self.made.set(made);
+            let _ = self.made.set(made.map(Box::new));
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
@@ -624,7 +626,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         }
     }
-    p.made.get()?.as_ref()
+    p.made.get()?.as_deref()
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -1148,6 +1150,36 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
 }
 
+/// A smaller preload is safe only when first use waits for the complete
+/// pipeline and the history contains a representative set of graphics draws.
+/// No live pipeline is evicted. ready() still builds every requested miss.
+fn selective_preload() -> bool {
+    // The title installs the heartbeat after its first creations. Do not
+    // cache an early absence, or latch the budgeted path in waits_for_all.
+    if HEARTBEAT.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    static SELECTIVE: OnceLock<bool> = OnceLock::new();
+    *SELECTIVE.get_or_init(|| {
+        if !std::env::var("LARP_PIPELINE_SELECTIVE").is_ok_and(|s| s.trim() == "1") {
+            return false;
+        }
+        let history = drawn_list().len();
+        let on = can_defer(history, waits_for_all(), pipeline_wait_budget().is_some());
+        tracing::info!(on, history, "pipelines: selective graphics preload (LARP_PIPELINE_SELECTIVE)");
+        on
+    })
+}
+
+fn can_defer(history: usize, full_wait: bool, budgeted: bool) -> bool {
+    history >= DRAWN_HOLD_MIN && full_wait && !budgeted
+}
+
+/// A previously drawn quad variant can be the only use of its base.
+fn preload_pair(key: &str, lasting: bool, history: &HashSet<String>) -> (bool, bool) {
+    (lasting || history.contains(key), history.contains(&quad_key(key)))
+}
+
 /// Hands `p` to the workers unless it is queued or made, or one of its
 /// shaders is skipped (`LARP_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>) {
@@ -1167,7 +1199,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    queue(&p);
+    if !selective_preload() || p.lasting() || drawn_before(&p.key) {
+        queue(&p);
+    }
     p
 }
 
@@ -1195,17 +1229,24 @@ fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
-        let list = super::created::list();
         let bytes = super::created::container_bytes();
-        let mut stored = super::created::ListedShaders::new(&bytes);
-        let with_variant = super::created::quads();
-        let target_sets: HashSet<String> = list
-            .iter()
-            .filter(|listed| with_variant.contains(&listed.key()))
-            .filter_map(|listed| Some(listed.graphics()?.target_set()))
-            .collect();
+        let (list, mut stored, target_sets) = super::created::preload(&bytes);
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        let mut deferred = 0u64;
         for listed in &list {
+            // Avoid interning cold shaders and retaining the graphics state
+            // of a disk entry before the title has even created it.
+            let (base, quad) = if selective_preload() {
+                let lasting = matches!(listed.shaders.as_slice(), [("compute", _)])
+                    || listed.shaders.iter().any(|(_, h)| crate::draw::BAKE_PIXEL_SHADERS.contains(&h.as_str()));
+                preload_pair(&listed.key(), lasting, drawn_list())
+            } else {
+                (true, true)
+            };
+            if !base && !quad {
+                deferred += 1;
+                continue;
+            }
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
@@ -1216,11 +1257,13 @@ fn listed() {
                 continue;
             };
             let graphics = listed.graphics();
-            let variant = super::quad_variants()
+            let variant = quad && super::quad_variants()
                 && graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
             let p = shared(Pending::new(shaders, graphics));
-            queue(&p);
-            queued += 1;
+            if base {
+                queue(&p);
+                queued += 1;
+            }
             if variant {
                 queue(&shared(Pending::quad_of(&p)));
                 variants += 1;
@@ -1228,6 +1271,7 @@ fn listed() {
         }
         tracing::info!(
             listed = list.len(),
+            deferred,
             queued,
             quad_mask_variants = variants,
             their_target_sets = target_sets.len(),
@@ -2405,5 +2449,30 @@ mod tests {
         // A title thread claimed `a` meanwhile: passed over.
         a.queue_state.store(MAKING, Ordering::Relaxed);
         assert_eq!(drained(&mut queue, true), named(&[("c", false), ("b", true)]));
+    }
+}
+
+#[cfg(test)]
+mod selective_tests {
+    use super::*;
+
+    #[test]
+    fn skip_only_with_history_and_an_unbounded_wait() {
+        assert!(can_defer(DRAWN_HOLD_MIN, true, false));
+        assert!(!can_defer(DRAWN_HOLD_MIN - 1, true, false));
+        assert!(!can_defer(DRAWN_HOLD_MIN, false, false));
+        assert!(!can_defer(DRAWN_HOLD_MIN, true, true));
+    }
+
+    #[test]
+    fn cold_graphics_wait_until_needed_but_persistent_work_is_early() {
+        let mut history = HashSet::new();
+        assert_eq!(preload_pair("a", false, &history), (false, false));
+        assert_eq!(preload_pair("a", true, &history), (true, false));
+        history.insert(quad_key("a"));
+        assert_eq!(preload_pair("a", false, &history), (false, true));
+        history.insert("a".to_owned());
+        assert_eq!(preload_pair("a", false, &history), (true, true));
+        assert_eq!(preload_pair("b", false, &history), (false, false));
     }
 }

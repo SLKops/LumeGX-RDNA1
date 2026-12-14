@@ -174,16 +174,15 @@ pub fn recommendation(hw: &Hardware, helixsr: bool) -> [(&'static str, String); 
     } else {
         "30"
     };
-    // A card without mesh shaders (RX 5000, Vega, Polaris, GTX): the layer runs the mesh
-    // programs as compute passes (mesh records), and the frame is the processor's: an RX 5700 XT
-    // played at a median of 11 frames a second on an i3-10105 and 21 to 24 on a Ryzen 5 5600
-    // (LumeGX-RDNA1 issue 2). With DLSS at most quality: HelixSR's DLSS quality (720p to 1080p)
-    // ran at the frame rate FSR balanced did there, with a cleaner picture and inside the card's
-    // 8 GB, where FSR quality went past them. With FSR at most balanced. A cap of 30, which these
-    // cards come near and which divides a 60 or 120 Hz screen's refreshes evenly; 40 was not
-    // reached.
+    // Cards without mesh shaders run mesh programs as compute. Keep the
+    // RX 5000 recommendation consistent with the 16 GB profile at 1080p.
+    // Preserve performance mode at higher resolutions.
     if no_mesh_shaders(&g) {
+        let rdna1 = g.split_once("RX ").is_some_and(|(_, model)| {
+            model.starts_with('5') && model.bytes().take_while(u8::is_ascii_digit).count() == 4
+        });
         upscaler = match upscaler.as_str() {
+            "dlss quality" | "dlss native" if rdna1 => "dlss balanced",
             "dlss native" => "dlss quality",
             "fsr native" | "fsr quality" => "fsr balanced",
             other => other,
@@ -332,10 +331,10 @@ mod tests {
     }
 
     #[test]
-    fn an_rx_5700_xt_gets_dlss_quality_where_helixsr_is_built() {
+    fn an_rx_5700_xt_gets_balanced_with_or_without_helixsr() {
         // The card's memory as `larp.exe adapter` gives it: a little under 8 GB.
         let card = hw("AMD Radeon RX 5700 XT", 7.98, 1920, 1080, 120);
-        assert_eq!(recommendation(&card, true).map(|x| x.1), ["1920x1080", "dlss quality", "30", "1 level down"]);
+        assert_eq!(recommendation(&card, true).map(|x| x.1), ["1920x1080", "dlss balanced", "30", "1 level down"]);
         assert_eq!(recommendation(&card, false).map(|x| x.1), ["1920x1080", "fsr balanced", "30", "1 level down"]);
         // More memory and a smaller screen: still no native without mesh shaders.
         let vii = hw("Radeon RX Vega 64", 16.0, 1920, 1080, 60);

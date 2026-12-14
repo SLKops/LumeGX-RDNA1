@@ -1009,10 +1009,18 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
-/// Says why a request failed; its result.
+/// Says why a request failed, and the file it read (by the path the title
+/// opened it with); its result.
 fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
+    let from_file = request.options & MEMORY_SOURCE == 0 && !request.source.is_null();
+    let file = if from_file {
+        file_id(request).map_or("(a file the host could not read the size of)", store::FileId::path)
+    } else {
+        "(memory)"
+    };
     tracing::warn!(
         options = format_args!("{:#x}", request.options),
+        file,
         offset = request.offset,
         source_size = request.source_size,
         destination_size = request.destination_size,
@@ -1020,9 +1028,47 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
         tag = request.tag,
         name = text(request.name),
         hr = format_args!("{:#010x}", hr as u32),
-        "dstorage: request failed: {why}"
+        "dstorage: request failed: {why}{}",
+        damage_note(hr, from_file, why)
     );
     hr
+}
+
+/// What failed at the zlib stage ([`fail`]'s `why`).
+const ZLIB_STAGE: &str = "zlib";
+
+/// What a failure says of the game file it read: zlib data that does not
+/// inflate, or a file that ends before the read, is a damaged or cut-short
+/// copy (a download that did not finish, a bad disk). The title stops at
+/// what it builds from the bytes: a player's levels.rpf had a block at
+/// 18222034960 that does not inflate, and the title broke 70 ms later at
+/// its check of a loaded resource's pointers (+0x4da6315,
+/// gabztoo/LumeGX-RDNA1 #14); the same block of a good copy inflates to the
+/// size asked. BCPack's own errors may be the decoder's: nothing said.
+fn damage_note(hr: HRESULT, from_file: bool, why: &str) -> &'static str {
+    match hr {
+        INVALID_DATA if from_file && why == ZLIB_STAGE => {
+            "; the game file's bytes there do not inflate: the file is most likely damaged (check the game's files, \
+             or copy this one again)"
+        }
+        END_OF_FILE if from_file => {
+            "; the game file ends before the read: it may be cut short (check the game's files, or copy this one \
+             again)"
+        }
+        _ => "",
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_game_file_that_does_not_inflate_or_ends_early_is_called_damaged() {
+    assert!(damage_note(INVALID_DATA, true, ZLIB_STAGE).contains("damaged"));
+    assert!(damage_note(END_OF_FILE, true, "reading the source").contains("cut short"));
+    // From memory, or a BCPack error (maybe the decoder's), or another result: nothing.
+    assert_eq!(damage_note(INVALID_DATA, false, ZLIB_STAGE), "");
+    assert_eq!(damage_note(END_OF_FILE, false, "copying"), "");
+    assert_eq!(damage_note(INVALID_DATA, true, "bad BCPack block"), "");
+    assert_eq!(damage_note(E_INVALIDARG, true, ZLIB_STAGE), "");
 }
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
@@ -1145,7 +1191,7 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRES
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
+        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, ZLIB_STAGE))?;
         packed.truncate(n);
         return Ok(Cow::Owned(packed));
     }
@@ -1159,7 +1205,7 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
         Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
-        None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
+        None => inflate(source, out).map_err(|hr| fail(request, hr, ZLIB_STAGE)),
     }
 }
 

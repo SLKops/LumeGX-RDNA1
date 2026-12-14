@@ -51,6 +51,42 @@ const LEAST: u32 = 1072;
 /// The ceiling of the upper bound on a host without ray queries, in EV.
 const DEFAULT_CEILING: f32 = 3.0;
 
+/// The daylight preset couples the exposure cap and the fill. Keep manual
+/// exposure and ambient settings, including sweeps, independent of it.
+pub(crate) fn daylight() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_AMBIENT_DAYLIGHT").is_ok_and(|v| v.trim() == "1")
+            && !larp_shader::emit::host_ray_queries()
+            && !said()
+            && std::env::var_os("LARP_EXPOSURE_CEILING").is_none()
+            && crate::ambient::uses_default_fill()
+    })
+}
+
+/// Two coefficients of the adaptation curve in the block logged as `fixed`.
+const ADAPTATION: u64 = 1012;
+pub(crate) const DAYLIGHT_CAP: f32 = -8.0;
+
+/// A heuristic for the daylight profile measured in the starting house.
+/// Its upper bound was 3.0 to 3.36, but the upper bound alone also occurs
+/// outdoors. Fade out as the exposure curve or either bound changes.
+fn daylight_cap(lower: f32, title: f32, curve: [f32; 2]) -> Option<f32> {
+    if ![lower, title, curve[0], curve[1]].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let distance = ((title - 3.0).abs() / 0.4)
+        .max((lower + 12.9).abs() / 0.2)
+        .max((curve[0] - 8.0).abs() / 0.35)
+        .max((curve[1] + 4.0).abs() / 0.35);
+    if distance >= 3.0 {
+        return None;
+    }
+    let t = ((distance - 1.0) * 0.5).max(0.0);
+    let fade = t * t * (3.0 - 2.0 * t);
+    Some(DAYLIGHT_CAP + (DEFAULT_CEILING - DAYLIGHT_CAP) * fade)
+}
+
 /// The ceiling the upper bound is held to (`LARP_EXPOSURE_CEILING`: EV, or
 /// `off`; unset, [`DEFAULT_CEILING`] on a host without ray queries).
 fn ceiling() -> Option<f32> {
@@ -187,7 +223,18 @@ pub(crate) fn bound(address: u64, size: u32) {
     }
     let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
     let kept = kept.get_or_insert_with(Kept::default);
-    let Lowered { upper, lower, now, title, want } = lowered(limits, kept.bounds.get(&address).copied(), drop_now(), ceiling());
+    let Lowered { upper, lower, now, title, mut want } = lowered(limits, kept.bounds.get(&address).copied(), drop_now(), ceiling());
+    if daylight() {
+        // SAFETY: the two floats are within the same LEAST-byte view as LIMITS.
+        let curve = unsafe { ((address + ADAPTATION) as *const [f32; 2]).read_unaligned() };
+        if let Some(cap) = daylight_cap(lower, title, curve) {
+            want = want.min(cap).max(lower);
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| {
+                tracing::info!(title, written = want, ?curve, "exposure: daylight fill profile active (LARP_AMBIENT_DAYLIGHT)");
+            });
+        }
+    }
     static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if want < title && !said() && !HELD.swap(true, std::sync::atomic::Ordering::Relaxed) {
         tracing::info!(
@@ -236,6 +283,28 @@ pub(crate) fn bound(address: u64, size: u32) {
 #[cfg(test)]
 mod tests {
     use super::{Lowered, lowered};
+
+    #[test]
+    fn daylight_matches_the_room_and_fades_back_to_the_normal_cap() {
+        use super::{DAYLIGHT_CAP, daylight_cap};
+        let curve = [7.9596, -4.0712];
+        assert_eq!(daylight_cap(-12.9, 3.0536, curve), Some(DAYLIGHT_CAP));
+        assert_eq!(daylight_cap(-12.9, 3.3556, [7.86, -4.166]), Some(DAYLIGHT_CAP));
+        assert_eq!(daylight_cap(-12.9, 5.981, [7.15, -5.05]), None);
+        assert_eq!(daylight_cap(-12.9, 3.791, [12.57, -6.16]), None);
+        assert_eq!(daylight_cap(-12.9, 3.0, [f32::NAN, -4.0]), None);
+        assert_eq!(daylight_cap(-2.0, 3.0, curve), None);
+        assert_eq!(daylight_cap(-12.9, 0.0, curve), None);
+        let mut last = DAYLIGHT_CAP;
+        // Smoothstep has peak slope 1.5 over the 0.8-wide transition.
+        let max_step = (3.0 - DAYLIGHT_CAP) * 1.5 * 0.01 / 0.8;
+        for i in 0..=150 {
+            let cap = daylight_cap(-12.9, 3.0 + i as f32 * 0.01, curve).unwrap_or(3.0);
+            assert!(cap >= last && cap - last <= max_step + 1e-5);
+            last = cap;
+        }
+        assert_eq!(last, 3.0);
+    }
 
     #[test]
     fn the_upper_bound_is_lowered_once_and_given_back() {

@@ -15,42 +15,34 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::update::{self, Progress, Release};
-use crate::{deps, play, services};
+use crate::{deps, lab, play, services};
 
 mod ui_colors {
     use eframe::egui::Color32;
-    pub const BASE: Color32 = Color32::from_rgb(10, 10, 17);
-    pub const SIDE: Color32 = Color32::from_rgb(13, 13, 22);
-    pub const PAGE: Color32 = Color32::from_rgb(17, 17, 28);
-    pub const CARD: Color32 = Color32::from_rgb(24, 24, 38);
-    pub const CARD_LINE: Color32 = Color32::from_rgb(38, 38, 58);
-    pub const FIELD: Color32 = Color32::from_rgb(32, 32, 50);
-    pub const FIELD_HOVER: Color32 = Color32::from_rgb(44, 44, 68);
-    pub const FIELD_DOWN: Color32 = Color32::from_rgb(28, 28, 44);
-    pub const FIELD_LINE: Color32 = Color32::from_rgb(64, 64, 94);
+    pub const BASE: Color32 = Color32::from_rgb(16,14,25);
+
+    pub const PAGE: Color32 = Color32::from_rgb(16,14,25);
+    pub const CARD: Color32 = Color32::from_rgb(28,25,41);
+    pub const CARD_LINE: Color32 = Color32::from_rgb(49,42,62);
+    pub const FIELD: Color32 = Color32::from_rgb(43,37,58);
+    pub const FIELD_HOVER: Color32 = Color32::from_rgb(66,52,77);
+    pub const FIELD_DOWN: Color32 = Color32::from_rgb(56,38,58);
+    pub const FIELD_LINE: Color32 = Color32::from_rgb(74,64,91);
     pub const FIELD_OFF: Color32 = Color32::from_rgb(28, 28, 42);
-    pub const TEXT: Color32 = Color32::from_rgb(236, 235, 248);
-    pub const SUB: Color32 = Color32::from_rgb(158, 156, 186);
-    pub const DIM: Color32 = Color32::from_rgb(118, 116, 146);
+    pub const TEXT: Color32 = Color32::from_rgb(249,247,254);
+    pub const SUB: Color32 = Color32::from_rgb(184,178,200);
+    pub const DIM: Color32 = Color32::from_rgb(140,134,157);
     pub const WHITE: Color32 = Color32::from_rgb(255, 255, 255);
-    pub const LINE: Color32 = Color32::from_rgb(33, 33, 51);
-    pub const ACCENT: Color32 = Color32::from_rgb(124, 77, 255);
-    pub const ACCENT_HOVER: Color32 = Color32::from_rgb(146, 106, 255);
-    pub const ACCENT_DOWN: Color32 = Color32::from_rgb(98, 56, 214);
+    pub const LINE: Color32 = Color32::from_rgb(51,41,63);
+    pub const ACCENT: Color32 = Color32::from_rgb(252,57,103);
+    pub const ACCENT_HOVER: Color32 = Color32::from_rgb(255,99,127);
+    pub const ACCENT_DOWN: Color32 = Color32::from_rgb(222,42,92);
     pub const OFF: Color32 = Color32::from_rgb(52, 52, 74);
-    pub const FOCUS: Color32 = Color32::from_rgb(176, 148, 255);
-    pub const GOOD: Color32 = Color32::from_rgb(64, 214, 166);
+    pub const FOCUS: Color32 = Color32::from_rgb(255,132,102);
+    pub const GOOD: Color32 = Color32::from_rgb(86,224,176);
     pub const WARN: Color32 = Color32::from_rgb(255, 190, 70);
     pub const BAD: Color32 = Color32::from_rgb(255, 92, 122);
-    pub const NAV_HOVER: Color32 = Color32::from_rgb(22, 22, 36);
-    pub const NAV_SEL: Color32 = Color32::from_rgb(36, 30, 66);
-    pub const NAV_TEXT: Color32 = Color32::from_rgb(188, 186, 212);
     pub const BANNER_TEXT: Color32 = Color32::from_rgb(208, 206, 228);
-    pub const KEYCAP: Color32 = Color32::from_rgb(76, 76, 104);
-    /// The glow around the light: the accent, see-through.
-    pub const GLOW: Color32 = Color32::from_rgba_premultiplied(31, 19, 64, 64);
-    /// The orb's cool edge.
-    pub const CYAN: Color32 = Color32::from_rgb(86, 204, 242);
 }
 use ui_colors as c;
 
@@ -59,13 +51,10 @@ fn pt(points: f32) -> f32 {
     points * 96.0 / 72.0
 }
 fn body() -> FontId {
-    FontId::new(pt(9.75), FontFamily::Proportional)
-}
-fn title_font() -> FontId {
-    FontId::new(pt(10.0), FontFamily::Proportional)
+    FontId::new(14.0, FontFamily::Proportional)
 }
 fn desc() -> FontId {
-    FontId::new(pt(9.0), FontFamily::Proportional)
+    FontId::new(12.7, FontFamily::Proportional)
 }
 fn small() -> FontId {
     FontId::new(pt(8.25), FontFamily::Proportional)
@@ -83,15 +72,7 @@ fn icon(points: f32) -> FontId {
     FontId::new(pt(points), FontFamily::Name("icons".into()))
 }
 
-/// The pages: id, text key, glyph.
-const PAGES: [(&str, &str, char); 6] = [
-    ("game", "tab_game", '\u{E7FC}'),
-    ("display", "tab_display", '\u{E7F4}'),
-    ("quality", "tab_quality", '\u{E91B}'),
-    ("controls", "tab_controls", '\u{E962}'),
-    ("advanced", "tab_advanced", '\u{E9E9}'),
-    ("tools", "tab_tools", '\u{E90F}'),
-];
+
 
 /// The system fonts the launcher draws with (Segoe UI, its bold and black, Segoe's icons), egui's own
 /// where one is missing.
@@ -111,6 +92,8 @@ pub fn fonts(ctx: &egui::Context) {
     let semi = load("segoe-semibold", &["seguisb.ttf"]);
     let bold = load("segoe-bold", &["segoeuib.ttf"]);
     let black = load("segoe-black", &["seguibl.ttf"]);
+    let impact=load("impact",&["impact.ttf","seguibl.ttf"]);
+    let italic=load("italic",&["seguibli.ttf","segoeuiz.ttf"]);
     let icons = load("icons", &["SegoeIcons.ttf", "segmdl2.ttf"]);
     let fallback: Vec<String> = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let with = |first: &[&str]| -> Vec<String> { first.iter().map(|s| (*s).to_owned()).chain(fallback.iter().cloned()).collect() };
@@ -123,14 +106,20 @@ pub fn fonts(ctx: &egui::Context) {
     defs.families.insert(FontFamily::Name("cond".into()), heavy);
     defs.families.insert(FontFamily::Name("head".into()), if bold { with(&["segoe-bold", "segoe"]) } else { semibold });
     defs.families.insert(FontFamily::Name("icons".into()), if icons { with(&["icons"]) } else { fallback.clone() });
+    defs.families.insert(FontFamily::Name("poster".into()), if impact{with(&["impact"])}else{with(&["segoe-bold"])});
+    defs.families.insert(FontFamily::Name("italic".into()), if italic{with(&["italic"])}else{with(&["segoe-bold"])});
     ctx.set_fonts(defs);
 }
 
 /// The dark style: the window's colours on egui's widgets (text fields, lists, scroll bars).
 pub fn style(ctx: &egui::Context) {
-    ctx.global_style_mut(|s| {
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.all_styles_mut(|s| {
         let v = &mut s.visuals;
-        *v = egui::Visuals::dark();
+        *v=egui::Visuals::dark();
+        v.dark_mode=true;
+        v.widgets.open.fg_stroke=Stroke::new(1.0,c::WHITE);
+
         v.panel_fill = c::PAGE;
         v.window_fill = c::CARD;
         v.extreme_bg_color = c::FIELD;
@@ -152,7 +141,7 @@ pub fn style(ctx: &egui::Context) {
         v.widgets.open.weak_bg_fill = c::FIELD;
         v.widgets.open.bg_stroke = Stroke::new(1.0, c::FOCUS);
         v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, c::CARD_LINE);
-        s.spacing.item_spacing = vec2(8.0, 4.0);
+        s.spacing.item_spacing = vec2(8.0, 5.0);
         s.spacing.button_padding = vec2(12.0, 6.0);
         s.spacing.interact_size = vec2(40.0, 32.0);
         s.text_styles.insert(egui::TextStyle::Body, body());
@@ -187,7 +176,7 @@ fn dark_title_bar() {
 
 enum Check {
     Idle,
-    Checking(Receiver<Result<Option<Release>, String>>),
+    Checking(Receiver<Lookup>),
     Latest,
     New(Release),
     Failed(String),
@@ -195,6 +184,7 @@ enum Check {
 }
 
 enum Work {
+    Lab { mods: bool, online: bool },
     Deps(Vec<deps::Set>),
     Update(Release),
 }
@@ -207,6 +197,12 @@ struct Task {
 
 /// What an answer leads to.
 enum Then {
+    LabInstall { mods: bool, online: bool },
+    LabPlay,
+    LabProgress(Box<lab::progress::Plan>),
+    ShowCenter(Vec<Release>),
+    ReviewUpdate(Release),
+    Profile16,
     Nothing,
     /// The DLLs of a new folder.
     Deps(Vec<deps::Set>),
@@ -240,7 +236,13 @@ struct Dialog {
     no: Then,
 }
 
+type SharedSettingsResult = Option<(PathBuf, Result<String, Option<String>>)>;
 pub struct App {
+    highlights: Highlights,
+    hub: Hub,
+    news: News,
+    gallery: Option<egui::TextureHandle>,
+    scene: Option<egui::TextureHandle>,
     root: Root,
     lang: Lang,
     s: Settings,
@@ -254,14 +256,13 @@ pub struct App {
     task: Option<Task>,
     cache_mb: Option<u64>,
     reco_pending_first: bool,
-    lang_arg: Option<String>,
     /// The questions and notes waiting, the first one shown.
     dialogs: VecDeque<Dialog>,
     /// The folder picker's answer, while it is open (on a thread of its own).
     folder_rx: Option<Receiver<Option<PathBuf>>>,
     /// F10's settings exported (`true`) or imported from here, while its file dialog and
     /// `larp.exe` run (on a thread of their own): the file and how it went, none if cancelled.
-    share_rx: Option<(bool, Receiver<Option<(PathBuf, Result<String, Option<String>>)>>)>,
+    share_rx: Option<(bool, Receiver<SharedSettingsResult>)>,
     /// Whether the game ran at the last look ([`App::poll`]), and when that was: when it ends
     /// while the launcher is open, what its F10 menu changed is taken back.
     game_was_running: bool,
@@ -271,13 +272,13 @@ pub struct App {
 impl App {
     pub fn new(root: Root, lang_arg: Option<String>, page_arg: Option<usize>) -> App {
         let first_open = !root.ini().is_file();
-        let loaded = Settings::load(&root.ini());
-        // What the F10 menu changed in the game's files since the last PLAY (saved as the
-        // launcher's own at the first frame: `saved` is the file as it was).
+        let loaded = play::load_settings(&root.ini(), root.layer.as_ref());
+        // Reflect in-game choices without writing the INI until the user edits or starts.
         let mut s = loaded.clone();
         play::sync_from_game(&mut s, root.layer.as_ref());
-        let lang = Self::lang_of(lang_arg.as_deref().unwrap_or(s.get("ui_language")));
-        let page = page_arg.filter(|&p| p < PAGES.len()).unwrap_or_else(|| PAGES.iter().position(|p| p.0 == s.get("last_tab")).unwrap_or(0));
+        let pref = std::fs::read_to_string(root.dir.join("LumeVista.lang")).unwrap_or_default();
+        let lang = Self::lang_of(lang_arg.as_deref().unwrap_or(pref.trim()));
+        let page = if page_arg == Some(8) { 7 } else { page_arg.filter(|&p|p<=7).unwrap_or(6) };
         let layer = root.layer.clone();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -285,7 +286,12 @@ impl App {
         });
         let check = if !root.packaged { Check::Dev } else { Check::Idle };
         App {
-            saved: loaded,
+            highlights: Highlights::load(&root.dir),
+            hub: Hub::new(&root),
+            news: News { tab: if page_arg == Some(8) {5} else {0}, ..News::default() },
+            gallery: None,
+            scene: None,
+            saved: s.clone(),
             game_was_running: false,
             game_checked: None,
             s,
@@ -299,7 +305,6 @@ impl App {
             task: None,
             cache_mb: None,
             reco_pending_first: first_open,
-            lang_arg,
             dialogs: VecDeque::new(),
             folder_rx: None,
             share_rx: None,
@@ -309,13 +314,14 @@ impl App {
 
     fn lang_of(code: &str) -> Lang {
         match code {
-            "pt" => Lang::Pt,
+            "es" => Lang::Es,
+            "pt" | "pt-BR" => Lang::Pt,
             "en" => Lang::En,
             _ => {
                 use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
                 // SAFETY: a plain query.
                 let id = unsafe { GetUserDefaultUILanguage() };
-                if id & 0x3ff == 0x16 { Lang::Pt } else { Lang::En }
+                match id & 0x3ff {0x16 => Lang::Pt, 0x0a => Lang::Es, _ => Lang::En}
             }
         }
     }
@@ -346,10 +352,17 @@ impl App {
     /// its answer leads to once answered. Enter is Yes (OK), Escape No, as Windows' box had.
     fn show_dialog(&mut self, ctx: &egui::Context) -> Option<Then> {
         let d = self.dialogs.front()?;
-        let (yes_label, no_label) = match d.ask {
-            Ask::Ok => (self.t("b_ok"), None),
-            Ask::YesNo => (self.t("b_yes"), Some(self.t("b_no"))),
+        let notice = matches!(d.yes, Then::ShowCenter(_));
+        let (yes_label, no_label) = if notice {
+            (self.tr("Ver cambios", "Ver mudanças", "View changes"),
+             Some(self.tr("Más tarde", "Mais tarde", "Later")))
+        } else {
+            match d.ask {
+                Ask::Ok => (self.t("b_ok"), None),
+                Ask::YesNo => (self.t("b_yes"), Some(self.t("b_no"))),
+            }
         };
+        let mut selected = None;
         let (mark, color) = match d.kind {
             Kind::Info => ("i", c::SUB),
             Kind::Question => ("?", c::SUB),
@@ -361,12 +374,24 @@ impl App {
         let shown = egui::Modal::new(egui::Id::unique("dialog")).frame(frame).backdrop_color(Color32::from_black_alpha(150)).show(ctx, |ui| {
             let w = (ctx.content_rect().width() - 120.0).clamp(280.0, 560.0);
             ui.set_width(w);
-            ui.horizontal_top(|ui| {
-                ui.label(RichText::new(mark).font(head_font(22.0)).color(color));
-                ui.add_space(10.0);
-                ui.add(egui::Label::new(RichText::new(&d.text).font(body()).color(c::TEXT)).wrap());
-            });
+            if notice {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("\u{e895}").font(icon(19.)).color(c::ACCENT));
+                    ui.add_space(4.);
+                    ui.label(RichText::new(&d.text).font(head_font(15.)).color(c::WHITE));
+                });
+            } else {
+                ui.horizontal_top(|ui| {
+                    ui.label(RichText::new(mark).font(head_font(22.0)).color(color));
+                    ui.add_space(10.0);
+                    ui.add(egui::Label::new(RichText::new(&d.text).font(body()).color(c::TEXT)).wrap());
+                });
+            }
             ui.add_space(16.0);
+            if let Then::ShowCenter(releases) = &d.yes {
+                selected = self.update_choices(ui, releases);
+                ui.add_space(12.);
+            }
             // As tall as the buttons (a layout of its own would take the height left).
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
                 if let Some(no) = no_label
@@ -375,13 +400,17 @@ impl App {
                     answer = Some(false);
                 }
                 ui.add_space(8.0);
-                if button(ui, yes_label, true, 96.0, 32.0).clicked() {
+                if button(ui, yes_label, !notice, 96.0, 32.0).clicked() {
                     answer = Some(true);
                 }
             });
         });
+        if let Some(release) = selected {
+            self.dialogs.pop_front();
+            return Some(Then::ReviewUpdate(release));
+        }
         if answer.is_none() {
-            let enter = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            let enter = !matches!(d.yes,Then::Update(_) | Then::LabInstall { .. } | Then::LabPlay | Then::LabProgress(_)) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             if enter {
                 answer = Some(true);
             } else if shown.should_close() && !shown.backdrop_response.clicked() {
@@ -397,6 +426,11 @@ impl App {
     /// What an answer leads to.
     fn run(&mut self, then: Then, ctx: &egui::Context) {
         match then {
+            Then::LabInstall { mods,online } => self.start_task(Work::Lab { mods,online }),
+            Then::LabPlay => self.launch_lab(ctx),
+            Then::LabProgress(plan) => self.apply_progress(&plan),
+            Then::ShowCenter(_) => {self.page=5;self.hub.jump=true;}
+            Then::ReviewUpdate(release) => self.confirm_release(release),
             Then::Nothing => {}
             Then::Deps(sets) => self.start_task(Work::Deps(sets)),
             Then::Saves(None) => self.s.set("saves_import", "declined"),
@@ -433,6 +467,8 @@ impl App {
                 if paths::game_running() {
                     self.say(fmt(self.t("m_update_bad"), &[self.t("m_close_game")]), Kind::Warning);
                 } else {
+                    self.page = 5;
+                    self.hub.jump = true;
                     self.start_task(Work::Update(rel));
                 }
             }
@@ -440,21 +476,20 @@ impl App {
                 services::clear_cache(&layer);
                 self.cache_mb = None;
             }
+            Then::Profile16 => self.s.apply_16gb(play::dlss_runs(self.root.layer.as_ref())),
             Then::Reset => {
                 let dir = self.s.get("game_dir").to_owned();
                 self.s.reset(&dir);
             }
             Then::Relaunch => {
-                let _ = self.s.save(&self.root.ini());
-                self.saved = self.s.clone();
-                let _ = std::process::Command::new(self.root.dir.join(paths::LAUNCHER_EXE)).current_dir(&self.root.dir).spawn();
+                let _ = std::process::Command::new(std::env::current_exe().unwrap_or_else(|_| self.root.dir.join(paths::LAUNCHER_EXE))).current_dir(&self.root.dir).spawn();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
     }
 
     fn num(&self, v: &str) -> String {
-        if self.lang == Lang::Pt { v.replace('.', ",") } else { v.to_owned() }
+        if self.lang != Lang::En { v.replace('.', ",") } else { v.to_owned() }
     }
 
     fn game_state(&self) -> GameExe {
@@ -471,9 +506,11 @@ impl App {
             self.check = Check::Dev;
             return;
         }
+        self.hub.checked = Some(std::time::Instant::now());
+        let beta=self.hub.beta;
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let _ = tx.send(update::latest().map_err(|e| e.to_string()));
+            let _ = tx.send(Lookup::fetch(beta));
         });
         self.check = Check::Checking(rx);
     }
@@ -705,6 +742,8 @@ impl App {
                 .map(|v| ((*v).to_owned(), if *v == "1.0" { format!("{} ({})", self.num(v), t("v_sens_default")) } else { self.num(v) }))
                 .collect(),
             "audio_lock" => vec![("auto".into(), t("v_auto")), ("on".into(), t("v_on")), ("off".into(), t("v_off"))],
+            "cpu_workers" => vec![("auto".into(), t("v_default")), ("5".into(), "5".into())],
+            "world_lod" => vec![("keep".into(), t("beta_keep")), ("default".into(), t("v_default")), ("0.5".into(), "0.5".into())],
             "mesh_batch" => vec![("32".into(), format!("32 ({})", t("v_default"))), ("64".into(), "64".into()), ("128".into(), "128".into())],
             "pipeline_wait" => vec![("off".into(), t("v_off_f")), ("4".into(), "4 ms".into()), ("8".into(), "8 ms".into()), ("16".into(), "16 ms".into())],
             _ => Vec::new(),
@@ -718,6 +757,8 @@ impl App {
     /// a game already running, 4 NVIDIA's shader heap, 5 the start. A question stops it; its
     /// Yes goes on from the next check.
     fn play(&mut self, ctx: &egui::Context, from: u8) {
+        
+        if self.updating() || matches!(self.task.as_ref().map(|t| &t.work),Some(Work::Lab { .. })){return}
         let Some(layer) = self.root.layer.clone() else { return };
         if from == 0 {
             match self.game_state() {
@@ -821,6 +862,7 @@ impl App {
         let title = self.t(if export { "t_export" } else { "t_import" });
         let lang = match self.lang {
             Lang::Pt => "pt-BR",
+            Lang::Es => "es",
             Lang::En => "en",
         };
         let (tx, rx) = channel();
@@ -844,6 +886,18 @@ impl App {
         let p = progress.clone();
         let root = self.root.clone();
         match &work {
+            Work::Lab { mods,online } => {
+                let (mods,online) = (*mods,*online);
+                let title = self.tr("Selecciona el ZIP de SonicRaT","Selecione o ZIP do SonicRaT","Choose the SonicRaT ZIP");
+                std::thread::spawn(move || {
+                    let file = root.dir.join(lab::PACK);
+                    let selected = if online { None } else if file.is_file() { Some(file) } else { paths::pick_zip(title) };
+                    let result = if online || selected.is_some() {
+                        lab::install(&root, selected.as_deref(), mods).map(|()| vec![lab::REV.into()]).map_err(|e|format!("{e:#}"))
+                    } else { Ok(Vec::new()) };
+                    let _=tx.send(result);
+                });
+            }
             Work::Deps(sets) => {
                 let sets = sets.clone();
                 std::thread::spawn(move || {
@@ -892,22 +946,35 @@ impl App {
                 self.recommend(true);
             }
         }
-        if let Check::Checking(rx) = &self.check
-            && let Ok(r) = rx.try_recv()
+        if let Check::Checking(rx) = &self.check {
+            match rx.try_recv() {
+                Ok(data) => self.on_catalog(data),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.check = Check::Failed(self.tr("Consulta interrumpida", "Consulta interrompida", "Check interrupted").into());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        } else if self.frames > 3 && self.root.packaged && self.s.on("update_check")
+            && self.task.is_none() && !self.game_was_running && self.dialogs.is_empty()
+            && self.hub.check_due()
         {
-            let mine = update::version_of(&self.root.version);
-            self.check = match r {
-                Ok(Some(rel)) if mine.is_some_and(|m| rel.version > m) => Check::New(rel),
-                Ok(_) => Check::Latest,
-                Err(e) => Check::Failed(e),
-            };
+            self.start_check();
         }
-        let finished = self.task.as_ref().and_then(|t| t.done.try_recv().ok());
+        let finished = self.task.as_ref().and_then(|t| match t.done.try_recv(){ Ok(r)=>Some(r),Err(std::sync::mpsc::TryRecvError::Disconnected)=>Some(Err("Update worker stopped".into())),Err(_)=>None });
         if let Some(result) = finished {
             let task = self.task.take();
             match (task.map(|t| t.work), result) {
+                (Some(Work::Lab { .. }), Ok(lines)) => {
+                    if !lines.is_empty() {
+                        self.say(self.tr("SonicRaT instalado en Vista-Lab. Usa Jugar con SonicRaT para probarlo.","SonicRaT instalado em Vista-Lab. Use Jogar com SonicRaT para testar.","SonicRaT installed in Vista-Lab. Select Play with SonicRaT to try it."), Kind::Info);
+                    }
+                }
+                (Some(Work::Lab { .. }), Err(e)) => {
+                    let msg = self.tr("No se pudo instalar la prueba. Comprueba el ZIP y la carpeta de destino.","Falha ao instalar o teste. Verifique o ZIP e a pasta de destino.","Trial installation failed. Check the ZIP and destination folder.");
+                    self.say(format!("{msg}\n\n{e}"), Kind::Warning);
+                }
                 (Some(Work::Update(rel)), Ok(_)) => {
-                    self.say_then(fmt(self.t("m_update_done"), &[&rel.version_text()]), Kind::Info, Then::Relaunch);
+                    let msg=if rel.vista{format!("Vista {} · {}",rel.version_text(),self.tr("Se reiniciará Vista.","O Vista será reiniciado.","Vista will restart."))}else{fmt(self.t("m_update_done"), &[&rel.version_text()])};self.say_then(msg, Kind::Info, Then::Relaunch);
                 }
                 (Some(Work::Update(_)), Err(e)) => {
                     self.say(fmt(self.t("m_update_bad"), &[&e]), Kind::Warning);
@@ -961,17 +1028,17 @@ impl App {
             self.start_check();
             return;
         };
-        let rel = rel.clone();
-        let bytes = larp_net::size(&rel.zip_url()).unwrap_or(18 << 20);
-        let mb = ((bytes as f64) / f64::from(1u32 << 20)).round().max(1.0);
-        let ask = fmt(self.t("m_update"), &[&self.root.version, &rel.version_text(), &format!("{mb:.0}")]);
-        self.ask(ask, Kind::Question, Then::Update(rel));
+        if !rel.ready { self.page=5;self.hub.jump=true;return; }
+        self.confirm_release(rel.clone());
     }
 
     fn keys(&mut self, ctx: &egui::Context) -> bool {
         let mut play = false;
         ctx.input(|i| {
             if i.modifiers.ctrl && !i.modifiers.alt {
+                if i.key_pressed(egui::Key::Num7){self.page=7;}
+                if i.key_pressed(egui::Key::Num8){self.page=7;self.news.tab=5;self.news.reset();}
+                if i.key_pressed(egui::Key::Num0) {self.page=6;}
                 let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6];
                 for (n, k) in keys.iter().enumerate() {
                     if i.key_pressed(*k) {
@@ -979,16 +1046,16 @@ impl App {
                     }
                 }
                 if i.key_pressed(egui::Key::PageDown) {
-                    self.page = (self.page + 1) % PAGES.len();
+                    self.page = [1,2,3,4,5,7,0,6][self.page];
                 }
                 if i.key_pressed(egui::Key::PageUp) {
-                    self.page = (self.page + PAGES.len() - 1) % PAGES.len();
+                    self.page = [6,0,1,2,3,4,7,5][self.page];
                 }
             } else if i.key_pressed(egui::Key::Enter) && !i.modifiers.any() {
                 play = true;
             }
         });
-        play && !egui::Popup::is_any_open(ctx) && self.task.is_none() && self.dialogs.is_empty() && self.folder_rx.is_none()
+        play && !ctx.egui_wants_keyboard_input() && !egui::Popup::is_any_open(ctx) && self.task.is_none() && self.dialogs.is_empty() && self.folder_rx.is_none()
     }
 }
 
@@ -998,115 +1065,6 @@ fn paint_text(ui: &egui::Ui, pos: egui::Pos2, anchor: Align2, s: &str, font: Fon
     ui.painter().text(pos, anchor, s, font, color)
 }
 
-/// A section heading (upper case, dim).
-fn head(ui: &mut egui::Ui, s: &str, first: bool) {
-    if !first {
-        ui.add_space(12.0);
-    }
-    ui.add_space(4.0);
-    // A small light before the group's name, as the mark's orb.
-    ui.horizontal(|ui| {
-        let (dot, _) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::hover());
-        ui.painter().circle_filled(dot.center(), 6.0, Color32::from_rgba_unmultiplied(124, 77, 255, 50));
-        ui.painter().circle_filled(dot.center(), 3.5, c::FOCUS);
-        ui.label(RichText::new(s).font(head_font(12.0)).color(c::TEXT));
-    });
-    ui.add_space(2.0);
-}
-
-/// A card: the title and its note on the left, the control on the right.
-fn card(ui: &mut egui::Ui, title: &str, note: &str, enabled: bool, control: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new()
-        .fill(c::CARD)
-        .stroke(Stroke::new(1.0, c::CARD_LINE))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(egui::Margin::symmetric(16, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            egui::Sides::new().shrink_left().spacing(24.0).show(
-                ui,
-                |ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(title).font(title_font()).color(if enabled { c::TEXT } else { c::DIM }));
-                        if !note.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(note).font(desc()).color(c::SUB)).wrap());
-                        }
-                    });
-                },
-                |ui| {
-                    ui.add_enabled_ui(enabled, control);
-                },
-            );
-        });
-    ui.add_space(4.0);
-}
-
-/// An on/off switch (42 x 22) with "On"/"Off" beside it; true when it changed.
-fn toggle(ui: &mut egui::Ui, value: &mut bool, on: &str, off: &str) -> bool {
-    let enabled = ui.is_enabled();
-    let word = if *value { on } else { off };
-    let word_w = ui.fonts_mut(|f| f.layout_no_wrap(on.to_owned(), body(), c::TEXT).size().x.max(f.layout_no_wrap(off.to_owned(), body(), c::TEXT).size().x));
-    let (rect, resp) = ui.allocate_exact_size(vec2(44.0 + 12.0 + word_w + 4.0, 30.0), Sense::click());
-    let mut changed = false;
-    if resp.clicked() {
-        *value = !*value;
-        changed = true;
-    }
-    let sw = Rect::from_min_size(pos2(rect.right() - 3.0 - 42.0, rect.center().y - 11.0), vec2(42.0, 22.0));
-    let hover = resp.hovered();
-    let p = ui.painter();
-    if !enabled {
-        p.rect_filled(sw, CornerRadius::same(11), c::FIELD_OFF);
-        p.rect_stroke(sw, CornerRadius::same(11), Stroke::new(1.5, c::CARD_LINE), StrokeKind::Inside);
-    } else if *value {
-        p.rect_filled(sw, CornerRadius::same(11), if hover { c::ACCENT_HOVER } else { c::ACCENT });
-    } else {
-        p.rect_stroke(sw, CornerRadius::same(11), Stroke::new(1.5, if hover { c::TEXT } else { c::SUB }), StrokeKind::Inside);
-    }
-    let d = 12.0;
-    let x = if *value { sw.right() - 5.0 - d } else { sw.left() + 5.0 };
-    let knob = if !enabled {
-        c::DIM
-    } else if *value {
-        c::WHITE
-    } else if hover {
-        c::TEXT
-    } else {
-        c::SUB
-    };
-    p.circle_filled(pos2(x + d / 2.0, sw.center().y), d / 2.0, knob);
-    let color = if !enabled {
-        c::DIM
-    } else if *value {
-        c::TEXT
-    } else {
-        c::SUB
-    };
-    paint_text(ui, pos2(sw.left() - 12.0, rect.center().y), Align2::RIGHT_CENTER, word, body(), color);
-    if resp.has_focus() {
-        ui.painter().rect_stroke(rect.shrink(1.0), CornerRadius::same(8), Stroke::new(1.0, c::FOCUS), StrokeKind::Inside);
-    }
-    changed
-}
-
-/// A list of choices (250 wide); true when it changed.
-fn picker(ui: &mut egui::Ui, id: &str, values: &[String], labels: &[String], current: &mut String, width: f32) -> bool {
-    let index = values.iter().position(|v| v == current).unwrap_or(0);
-    let shown = labels.get(index).cloned().unwrap_or_default();
-    let mut picked = index;
-    egui::ComboBox::from_id_salt(id).width(width).height(400.0).selected_text(RichText::new(shown).font(body())).show_ui(ui, |ui| {
-        for (i, l) in labels.iter().enumerate() {
-            ui.selectable_value(&mut picked, i, RichText::new(l).font(body()));
-        }
-    });
-    if (picked != index || values.get(index) != Some(current)) && picked < values.len() {
-        *current = values[picked].clone();
-        return true;
-    }
-    false
-}
-
-/// A button: the accent's (`primary`) or the fields' colours.
 fn button(ui: &mut egui::Ui, s: &str, primary: bool, min_width: f32, height: f32) -> egui::Response {
     let enabled = ui.is_enabled();
     let (fill, stroke, color) = if primary {
@@ -1114,7 +1072,7 @@ fn button(ui: &mut egui::Ui, s: &str, primary: bool, min_width: f32, height: f32
     } else {
         (if enabled { c::FIELD } else { c::FIELD_OFF }, Stroke::new(1.0, c::FIELD_LINE), if enabled { c::TEXT } else { c::DIM })
     };
-    let b = egui::Button::new(RichText::new(s).color(color).font(if primary { cond(17.0) } else { body() }))
+    let b = egui::Button::new(RichText::new(s).color(color).font(if primary { cond(11.5) } else { body() }))
         .fill(fill)
         .stroke(stroke)
         .corner_radius(CornerRadius::same(if primary { 6 } else { 5 }))
@@ -1140,645 +1098,18 @@ fn banner(ui: &mut egui::Ui, s: &str, warn: bool) {
     ui.add_space(4.0);
 }
 
-impl App {
-    fn toggle_card(&mut self, ui: &mut egui::Ui, key: &str, title: &str, note: &str, enabled: bool) {
-        let (on, off) = (self.t("on"), self.t("off"));
-        let mut v = self.s.on(key);
-        card(ui, self.t(title), if note.is_empty() { "" } else { self.t(note) }, enabled, |ui| {
-            if toggle(ui, &mut v, on, off) {}
-        });
-        self.s.set(key, if v { "on" } else { "off" });
-    }
 
-    fn picker_card(&mut self, ui: &mut egui::Ui, key: &str, title: &str, note: &str, enabled: bool) -> bool {
-        let (values, labels) = self.choices(key);
-        let mut cur = self.s.get(key).to_owned();
-        let mut changed = false;
-        card(ui, self.t(title), if note.is_empty() { "" } else { self.t(note) }, enabled, |ui| {
-            changed = picker(ui, key, &values, &labels, &mut cur, 250.0);
-        });
-        if changed || !values.contains(&cur) {
-            // An unknown value (an older one, a DLSS choice on another card) is the first.
-            if !values.contains(&cur) && !values.is_empty() {
-                cur = values[0].clone();
-            }
-            self.s.set(key, cur);
-        }
-        changed
-    }
-
-    fn header(&mut self, ui: &mut egui::Ui) {
-        let rect = ui.max_rect();
-        // The mark: an orb of light (a soft violet glow, a cool rim, a bright core).
-        let orb = pos2(rect.left() + 36.0, rect.top() + 30.0);
-        {
-            let p = ui.painter();
-            for (r, a) in [(22.0, 18u8), (17.0, 30), (13.0, 46)] {
-                p.circle_filled(orb, r, Color32::from_rgba_unmultiplied(124, 77, 255, a));
-            }
-            p.circle_filled(orb, 10.0, c::ACCENT);
-            p.circle_stroke(orb, 10.0, Stroke::new(1.5, c::CYAN));
-            p.circle_filled(orb + vec2(-3.0, -3.0), 3.2, Color32::from_rgba_unmultiplied(255, 255, 255, 230));
-        }
-        let lume = paint_text(ui, pos2(rect.left() + 58.0, rect.top() + 8.0), Align2::LEFT_TOP, "Lume", cond(22.0), c::TEXT);
-        let brand = paint_text(ui, pos2(lume.right() + 1.0, rect.top() + 8.0), Align2::LEFT_TOP, "GX", cond(22.0), c::FOCUS);
-        let brand = Rect::from_min_max(lume.min, brand.max);
-        let (sub, color) = match &self.check {
-            Check::New(r) => (format!("v{}  ·  {}", self.root.version, fmt(self.t("upd_banner"), &[&r.version_text()])), c::ACCENT),
-            _ => (format!("v{}  ·  {}", self.root.version, self.t("subtitle")), c::SUB),
-        };
-        paint_text(ui, pos2(rect.left() + 59.0, brand.bottom() - 2.0), Align2::LEFT_TOP, &sub, desc(), color);
-        // The language, then the status pill to its left.
-        let mut lang_value = match self.lang {
-            Lang::Pt => "pt".to_owned(),
-            Lang::En => "en".to_owned(),
-        };
-        let langs = ["en".to_owned(), "pt".to_owned()];
-        let names = ["English".to_owned(), "Português".to_owned()];
-        let lang_rect = Rect::from_min_size(pos2(rect.right() - 24.0 - 150.0, rect.center().y - 16.0), vec2(150.0, 32.0));
-        let mut changed = false;
-        ui.scope_builder(egui::UiBuilder::new().max_rect(lang_rect), |ui| {
-            changed = picker(ui, "ui_language", &langs, &names, &mut lang_value, 140.0);
-        })
-        .response
-        .on_hover_text(self.t("lang_tip"));
-        if changed {
-            self.s.set("ui_language", lang_value.as_str());
-            self.lang = App::lang_of(&lang_value);
-            self.lang_arg = None;
-        }
-        let ok = self.ok();
-        let label = if ok { self.t("ready") } else { self.t("missing") };
-        let w = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), strong(), c::TEXT).size().x) + 44.0;
-        let pill = Rect::from_min_size(pos2(lang_rect.left() - 12.0 - w, rect.center().y - 14.0), vec2(w, 28.0));
-        let resp = ui.interact(pill, ui.scope_id().with("pill"), if ok { Sense::hover() } else { Sense::click() });
-        let p = ui.painter();
-        if ok {
-            p.rect_filled(pill, CornerRadius::same(14), c::CARD);
-            p.rect_stroke(pill, CornerRadius::same(14), Stroke::new(1.0, c::CARD_LINE), StrokeKind::Inside);
-            p.circle_filled(pos2(pill.left() + 17.0, pill.center().y), 4.0, c::GOOD);
-            paint_text(ui, pos2(pill.left() + 28.0, pill.center().y), Align2::LEFT_CENTER, label, strong(), c::TEXT);
-        } else {
-            p.rect_filled(pill, CornerRadius::same(14), if resp.hovered() { c::ACCENT_HOVER } else { c::ACCENT });
-            p.circle_filled(pos2(pill.left() + 17.0, pill.center().y), 4.0, c::WHITE);
-            paint_text(ui, pos2(pill.left() + 28.0, pill.center().y), Align2::LEFT_CENTER, label, strong(), c::WHITE);
-            if resp.on_hover_text(self.t("missing_tip")).clicked() {
-                self.page = 0;
-            }
-        }
-    }
-
-    fn nav(&mut self, ui: &mut egui::Ui) {
-        let rect = ui.max_rect();
-        ui.painter().vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0, c::LINE));
-        for (n, (_, key, glyph)) in PAGES.iter().enumerate() {
-            let r = Rect::from_min_size(pos2(rect.left(), rect.top() + 14.0 + 48.0 * n as f32), vec2(rect.width() - 1.0, 46.0));
-            let resp = ui.interact(r, ui.scope_id().with(("nav", n)), Sense::click()).on_hover_text(fmt(self.t("nav_tip"), &[&format!("Ctrl+{}", n + 1)]));
-            if resp.clicked() {
-                self.page = n;
-            }
-            let sel = self.page == n;
-            let p = ui.painter();
-            let pill = r.shrink2(vec2(10.0, 4.0));
-            if sel {
-                p.rect_filled(pill, CornerRadius::same(19), c::NAV_SEL);
-                p.rect_stroke(pill, CornerRadius::same(19), Stroke::new(1.0, Color32::from_rgba_unmultiplied(124, 77, 255, 110)), StrokeKind::Inside);
-            } else if resp.hovered() {
-                p.rect_filled(pill, CornerRadius::same(19), c::NAV_HOVER);
-            }
-            paint_text(ui, pos2(pill.left() + 24.0, r.center().y), Align2::CENTER_CENTER, &glyph.to_string(), icon(12.5), if sel { c::FOCUS } else { c::SUB });
-            paint_text(ui, pos2(pill.left() + 46.0, r.center().y), Align2::LEFT_CENTER, self.t(key), head_font(11.0), if sel || resp.hovered() { c::TEXT } else { c::NAV_TEXT });
-        }
-    }
-
-    fn footer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, nav_w: f32) {
-        let rect = ui.max_rect();
-        ui.painter().hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, c::LINE));
-        let play_label = self.t("play");
-        let play_w = (ui.fonts_mut(|f| f.layout_no_wrap(play_label.to_owned(), cond(17.0), c::TEXT).size().x) + 90.0).max(210.0);
-        let play_rect = Rect::from_min_size(pos2(rect.right() - 24.0 - play_w, rect.center().y - 24.0), vec2(play_w, 48.0));
-        let enabled = self.root.layer.is_some() && self.task.is_none();
-        let mut clicked = false;
-        ui.scope_builder(egui::UiBuilder::new().max_rect(play_rect), |ui| {
-            ui.add_enabled_ui(enabled, |ui| {
-                let (r, resp) = ui.allocate_exact_size(vec2(play_w, 48.0), Sense::click());
-                let on = ui.is_enabled();
-                let fill = if !on {
-                    c::OFF
-                } else if resp.is_pointer_button_down_on() {
-                    c::ACCENT_DOWN
-                } else if resp.hovered() {
-                    c::ACCENT_HOVER
-                } else {
-                    c::ACCENT
-                };
-                if on {
-                    ui.painter().rect_filled(r.expand(6.0), CornerRadius::same(30), c::GLOW);
-                }
-                ui.painter().rect_filled(r, CornerRadius::same(24), fill);
-                if on {
-                    // A lighter top half: the light falls from above.
-                    let top = Rect::from_min_max(r.min, pos2(r.max.x, r.center().y));
-                    ui.painter().rect_filled(top.shrink2(vec2(10.0, 3.0)), CornerRadius::same(18), Color32::from_rgba_unmultiplied(255, 255, 255, 18));
-                }
-                if resp.has_focus() {
-                    ui.painter().rect_stroke(r.shrink(3.0), CornerRadius::same(8), Stroke::new(1.5, c::WHITE), StrokeKind::Inside);
-                }
-                let tw = ui.fonts_mut(|f| f.layout_no_wrap(play_label.to_owned(), cond(17.0), c::TEXT).size().x);
-                let left = r.center().x - (13.0 + 12.0 + tw) / 2.0;
-                let cy = r.center().y;
-                let h = 13.0 * 0.58;
-                let color = if on { c::WHITE } else { c::DIM };
-                ui.painter().add(egui::Shape::convex_polygon(vec![pos2(left, cy - h), pos2(left + 13.0, cy), pos2(left, cy + h)], color, Stroke::NONE));
-                paint_text(ui, pos2(left + 25.0, cy), Align2::LEFT_CENTER, play_label, cond(17.0), color);
-                let r = resp;
-                clicked = r.on_hover_text(self.t("play_tip")).clicked();
-            });
-        });
-        // The Enter keycap left of PLAY.
-        let kw = ui.fonts_mut(|f| f.layout_no_wrap("Enter".to_owned(), small(), c::SUB).size().x) + 16.0;
-        let key = Rect::from_min_size(pos2(play_rect.left() - 12.0 - kw, rect.center().y - 11.0), vec2(kw, 22.0));
-        let mut close = self.s.on("close_on_play");
-        let cap = self.t("close_on_play");
-        let toggle_x = rect.left() + nav_w + 24.0;
-        let cap_w = ui.fonts_mut(|f| f.layout_no_wrap(cap.to_owned(), body(), c::TEXT).size().x);
-        let collides = toggle_x + 44.0 + 12.0 + cap_w + 12.0 > key.left();
-        if !collides {
-            let p = ui.painter();
-            p.rect_stroke(key, CornerRadius::same(8), Stroke::new(1.0, c::KEYCAP), StrokeKind::Inside);
-            paint_text(ui, key.center(), Align2::CENTER_CENTER, "Enter", small(), c::SUB);
-        }
-        let tx = if collides { rect.left() + 20.0 } else { toggle_x };
-        let tr = Rect::from_min_size(pos2(tx, rect.center().y - 15.0), vec2(44.0 + 12.0 + cap_w + 4.0, 30.0));
-        let resp = ui.interact(tr, ui.scope_id().with("close_on_play"), Sense::click());
-        if resp.clicked() {
-            close = !close;
-        }
-        let sw = Rect::from_min_size(pos2(tr.left() + 3.0, tr.center().y - 11.0), vec2(42.0, 22.0));
-        let p = ui.painter();
-        if close {
-            p.rect_filled(sw, CornerRadius::same(11), if resp.hovered() { c::ACCENT_HOVER } else { c::ACCENT });
-            p.circle_filled(pos2(sw.right() - 11.0, sw.center().y), 6.0, c::WHITE);
-        } else {
-            p.rect_stroke(sw, CornerRadius::same(11), Stroke::new(1.5, if resp.hovered() { c::TEXT } else { c::SUB }), StrokeKind::Inside);
-            p.circle_filled(pos2(sw.left() + 11.0, sw.center().y), 6.0, if resp.hovered() { c::TEXT } else { c::SUB });
-        }
-        paint_text(ui, pos2(sw.right() + 12.0, tr.center().y), Align2::LEFT_CENTER, cap, body(), c::TEXT);
-        self.s.set("close_on_play", if close { "on" } else { "off" });
-        if clicked {
-            self.play(ctx, 0);
-        }
-    }
-
-    // ---- pages ----
-
-    fn page_game(&mut self, ui: &mut egui::Ui) {
-        if let Check::New(r) = &self.check {
-            let title = fmt(self.t("home_upd"), &[&r.version_text()]);
-            let b = fmt(self.t("b_update"), &[&r.version_text()]);
-            let mut go = false;
-            card(ui, &title, self.t("home_upd_note"), self.task.is_none(), |ui| {
-                go = button(ui, &b, false, 120.0, 32.0).clicked();
-            });
-            if go {
-                self.on_update();
-            }
-        }
-        head(ui, self.t("grp_game"), true);
-        // The game folder: a field and Browse.
-        let mut dir = self.s.get("game_dir").to_owned();
-        let mut browse = false;
-        egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(self.t("game_folder")).font(title_font()));
-                ui.add_space(14.0);
-                ui.label(RichText::new(self.t("browse_desc")).font(desc()).color(c::SUB));
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let bw = ui.fonts_mut(|f| f.layout_no_wrap(self.t("browse").to_owned(), body(), c::TEXT).size().x) + 36.0;
-                ui.add_sized(vec2(ui.available_width() - bw - 10.0, 32.0), egui::TextEdit::singleline(&mut dir).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)));
-                browse = button(ui, self.t("browse"), false, bw, 32.0).clicked();
-            });
-        });
-        ui.add_space(4.0);
-        if browse && self.folder_rx.is_none() {
-            let (tx, rx) = channel();
-            let (title, start) = (self.t("browse_desc"), dir.clone());
-            std::thread::spawn(move || {
-                let _ = tx.send(paths::pick_folder(title, &start));
-            });
-            self.folder_rx = Some(rx);
-        }
-        self.s.set("game_dir", dir.trim_end_matches('\\'));
-        // The suggestion for this PC.
-        let note = match &self.hw {
-            Some(hw) => fmt(
-                self.t("reco_note"),
-                &[&hw.gpu, &format!("{:.0}", hw.vram_gb), &hw.screen_w.to_string(), &hw.screen_h.to_string(), &hw.hz.to_string(), &format!("{:.0}", hw.ram_gb)],
-            ),
-            None => self.t("reco_wait").to_owned(),
-        };
-        let mut reco = false;
-        let has_hw = self.hw.is_some();
-        card(ui, self.t("reco"), &note, true, |ui| {
-            ui.add_enabled_ui(has_hw, |ui| reco = button(ui, self.t("b_reco"), false, 120.0, 32.0).clicked());
-        });
-        if reco {
-            self.recommend(false);
-        }
-        self.picker_card(ui, "console", "console", "console_note", true);
-        self.picker_card(ui, "language", "game_language", "game_language_note", true);
-        self.picker_card(ui, "prompts", "prompts", "prompts_note", true);
-        head(ui, self.t("grp_status"), false);
-        self.status(ui);
-    }
-
-    fn status(&mut self, ui: &mut egui::Ui) {
-        let layer = self.root.layer.clone();
-        let l = layer.as_ref();
-        if self.cache_mb.is_none() && let Some(layer) = l {
-            self.cache_mb = Some(paths::folder_mb(&layer.home.join("cache")));
-        }
-        #[derive(Clone, Copy, PartialEq)]
-        enum Dot {
-            Good,
-            Warn,
-            Bad,
-        }
-        let mut rows: Vec<(&str, Dot, String, String, Option<deps::Set>)> = Vec::new();
-        let found = self.t("found").to_owned();
-        match l {
-            Some(layer) => rows.push(("st_layer", Dot::Good, found.clone(), layer.exe.display().to_string(), None)),
-            None => rows.push(("st_layer", Dot::Bad, self.t("not_found").to_owned(), String::new(), None)),
-        }
-        if play::has_agility(l) {
-            rows.push(("st_agility", Dot::Good, found.clone(), l.map(|l| l.bin.join("D3D12").join("D3D12Core.dll").display().to_string()).unwrap_or_default(), None));
-        } else {
-            rows.push(("st_agility", Dot::Bad, self.t("agility_missing").to_owned(), String::new(), Some(deps::Set::Agility)));
-        }
-        if play::has_fsr(l) {
-            rows.push(("st_fsr", Dot::Good, found.clone(), l.map(|l| l.bin.join("fsr").display().to_string()).unwrap_or_default(), None));
-        } else {
-            rows.push(("st_fsr", Dot::Warn, self.t("fsr_missing").to_owned(), String::new(), Some(deps::Set::Fsr)));
-        }
-        if self.has_nvidia {
-            if play::has_dlss(l) {
-                rows.push(("st_dlss", Dot::Good, found.clone(), l.map(|l| l.bin.join("dlss").display().to_string()).unwrap_or_default(), None));
-            } else {
-                rows.push(("st_dlss", Dot::Warn, self.t("dlss_missing").to_owned(), String::new(), Some(deps::Set::Dlss)));
-            }
-        } else {
-            // DLSS on another card: HelixSR's, built on this PC when asked.
-            match play::helixsr_dll(l) {
-                Some(dll) => rows.push(("st_helixsr", Dot::Good, found.clone(), dll.display().to_string(), None)),
-                None => rows.push(("st_helixsr", Dot::Warn, self.t("helixsr_missing").to_owned(), String::new(), Some(deps::Set::Helixsr))),
-            }
-        }
-        if play::has_xess(l) {
-            rows.push(("st_xess", Dot::Good, found.clone(), l.map(|l| l.bin.join("xess").display().to_string()).unwrap_or_default(), None));
-        } else {
-            rows.push(("st_xess", Dot::Warn, self.t("xess_missing").to_owned(), String::new(), Some(deps::Set::Xess)));
-        }
-        let dir = self.s.get("game_dir").trim().to_owned();
-        let game = match self.game_state() {
-            GameExe::Ok => (Dot::Good, self.t("game_ok").to_owned()),
-            GameExe::Empty(n) => (Dot::Bad, fmt(self.t("game_empty"), &[&paths::format_bytes(n)])),
-            GameExe::Cloud => (Dot::Bad, self.t("game_cloud").to_owned()),
-            GameExe::Missing => (Dot::Bad, if dir.is_empty() { self.t("game_none") } else { self.t("game_wrong") }.to_owned()),
-        };
-        rows.push(("st_game", game.0, game.1, dir, None));
-        match (l, self.cache_mb) {
-            (Some(layer), Some(mb)) => rows.push((
-                "st_cache",
-                Dot::Good,
-                if mb == 0 { self.t("cache_empty").to_owned() } else { fmt(self.t("cache_mb"), &[&mb.to_string()]) },
-                layer.home.join("cache").display().to_string(),
-                None,
-            )),
-            _ => rows.push(("st_cache", Dot::Bad, "-".to_owned(), String::new(), None)),
-        }
-        let busy = self.task.is_some();
-        let mut get: Option<deps::Set> = None;
-        egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::symmetric(16, 6)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let name_w = rows.iter().map(|r| ui.fonts_mut(|f| f.layout_no_wrap(self.t(r.0).to_owned(), body(), c::TEXT).size().x)).fold(0.0, f32::max) + 24.0;
-            for (key, dot, value, tip, set) in &rows {
-                ui.horizontal(|ui| {
-                    ui.set_min_height(28.0);
-                    let (r, _) = ui.allocate_exact_size(vec2(14.0, 28.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 5.0, match dot {
-                        Dot::Good => c::GOOD,
-                        Dot::Warn => c::WARN,
-                        Dot::Bad => c::BAD,
-                    });
-                    let w = name_w.min(ui.available_width() * 0.45);
-                    ui.allocate_ui_with_layout(vec2(w, 28.0), Layout::left_to_right(Align::Center), |ui| {
-                        ui.set_min_width(w);
-                        ui.add(egui::Label::new(RichText::new(self.t(key)).font(body())).truncate());
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(set) = set {
-                            let url = match set {
-                                deps::Set::Agility => paths::AGILITY_PAGE,
-                                deps::Set::Fsr => paths::FSR_PAGE,
-                                deps::Set::Dlss => paths::DLSS_PAGE,
-                                deps::Set::Xess => paths::XESS_PAGE,
-                                deps::Set::Helixsr => paths::HELIXSR_PAGE,
-                            };
-                            let tip = if *set == deps::Set::Helixsr { "helixsr_tip" } else { "get_it_tip" };
-                            let r = ui.add_enabled_ui(!busy && self.root.layer.is_some(), |ui| button(ui, self.t("get_it"), false, 60.0, 26.0)).inner;
-                            if r.on_hover_text(format!("{}\n{url}", self.t(tip))).clicked() {
-                                get = Some(*set);
-                            }
-                        }
-                        let resp = ui.add(egui::Label::new(RichText::new(value).font(body()).color(c::SUB)).truncate());
-                        if !tip.is_empty() {
-                            resp.on_hover_text(tip);
-                        }
-                    });
-                });
-            }
-        });
-        ui.add_space(4.0);
-        if let Some(task) = &self.task
-            && let Work::Deps(_) = task.work
-        {
-            let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
-            banner(ui, &format!("… {p}"), false);
-        }
-        if let Some(set) = get {
-            if set == deps::Set::Helixsr {
-                // Someone else's program, NVIDIA's DLL under NVIDIA's license, a long build: asked first.
-                self.ask(self.t("m_helixsr"), Kind::Question, Then::Deps(vec![set]));
-            } else {
-                self.start_task(Work::Deps(vec![set]));
-            }
-        }
-    }
-
-    fn page_display(&mut self, ui: &mut egui::Ui) {
-        head(ui, self.t("grp_window"), true);
-        self.picker_card(ui, "window_mode", "window", "window_note", true);
-        self.picker_card(ui, "resolution", "resolution", "resolution_note", true);
-        head(ui, self.t("grp_frame"), false);
-        self.picker_card(ui, "frame_rate", "rate", "rate_note", true);
-        let mut tenths = (self.s.get("exposure").parse::<f64>().unwrap_or(0.0) * 10.0).round() as i32;
-        let lang = self.lang;
-        card(ui, self.t("exposure"), self.t("exposure_note"), true, |ui| {
-            let v = f64::from(tenths) / 10.0;
-            let mut shown = if tenths == 0 { "0.0".to_owned() } else { format!("{v:+.1}") };
-            if lang == Lang::Pt {
-                shown = shown.replace('.', ",");
-            }
-            ui.label(RichText::new(shown).font(body()));
-            let r = ui.add_sized(vec2(194.0, 32.0), egui::Slider::new(&mut tenths, -20..=20).show_value(false).handle_shape(egui::style::HandleShape::Circle).trailing_fill(true));
-            if r.double_clicked() {
-                tenths = 0;
-            }
-        });
-        let v = f64::from(tenths) / 10.0;
-        self.s.set("exposure", if tenths == 0 { "0".to_owned() } else { format!("{v:.1}") });
-        banner(ui, self.t("live_note"), false);
-    }
-
-    fn page_quality(&mut self, ui: &mut egui::Ui) {
-        let fsr = play::has_fsr(self.root.layer.as_ref());
-        ui.horizontal(|ui| {
-            ui.add_space(0.0);
-            ui.label(RichText::new(self.t("grp_aa").to_uppercase()).font(cond(11.5)).color(c::SUB));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                for (key, value, label) in [("pre_fps", "fsr performance", "v_fsr_performance"), ("pre_balanced", "fsr quality", "v_fsr_quality"), ("pre_best", "fsr native", "v_fsr_native")] {
-                    let sel = self.s.get("upscaler") == value && self.s.get("fsr_version") == "newest" && self.s.get("sharpening") == "default";
-                    let r = ui.add_enabled_ui(fsr, |ui| {
-                        egui::Button::new(RichText::new(self.t(key)).font(head_font(10.0)).color(if sel { c::TEXT } else { c::SUB }))
-                            .fill(c::FIELD)
-                            .stroke(Stroke::new(if sel { 1.5 } else { 1.0 }, if sel { c::ACCENT } else { c::FIELD_LINE }))
-                            .corner_radius(CornerRadius::same(10))
-                            .min_size(vec2(60.0, 30.0))
-                            .ui(ui)
-                    });
-                    if r.inner.on_hover_text(fmt(self.t("pre_tip"), &[self.t(label)])).clicked() {
-                        self.s.set("upscaler", value);
-                        self.s.set("fsr_version", "newest");
-                        self.s.set("sharpening", "default");
-                    }
-                }
-                ui.label(RichText::new(self.t("presets")).font(desc()).color(c::SUB));
-            });
-        });
-        ui.add_space(4.0);
-        // No DLSS on this card yet: where HelixSR's is got.
-        let note = if !self.has_nvidia && play::helixsr_dll(self.root.layer.as_ref()).is_none() { "upscaler_note_hx" } else { "upscaler_note" };
-        self.picker_card(ui, "upscaler", "upscaler", note, true);
-        // HelixSR's Preset K, once its setup built it: which of HelixSR's networks runs DLSS.
-        if !self.has_nvidia && play::helixsr_k_dll(self.root.layer.as_ref()).is_some() {
-            let uses_dlss = self.s.get("upscaler").starts_with("dlss ");
-            self.picker_card(ui, "dlss_model", "dlss_model", "dlss_model_note", uses_dlss);
-        }
-        let uses_fsr = fsr && self.s.get("upscaler") != "game taa";
-        self.picker_card(ui, "fsr_version", "fsr_version", "fsr_version_note", uses_fsr);
-        self.picker_card(ui, "sharpening", "sharpening", "sharpening_note", uses_fsr);
-        self.picker_card(ui, "frame_generation", "framegen", "framegen_note", uses_fsr);
-        let up = self.s.get("upscaler");
-        if !fsr {
-            banner(ui, self.t("no_fsr"), true);
-        } else if !up.ends_with(" native") && up != "game taa" {
-            banner(ui, self.t("upscaling_note"), false);
-        }
-        head(ui, self.t("grp_memory"), false);
-        self.picker_card(ui, "texture_detail", "texture", "texture_note", true);
-        self.picker_card(ui, "stream_budget", "budget", "budget_note", true);
-    }
-
-    fn page_controls(&mut self, ui: &mut egui::Ui) {
-        head(ui, self.t("grp_input"), true);
-        self.picker_card(ui, "input", "input", "input_note", true);
-        self.picker_card(ui, "keyboard", "keyboard", "keyboard_note", true);
-        self.toggle_card(ui, "first_person", "first_person", "first_person_note", true);
-        head(ui, self.t("grp_mouse"), false);
-        self.picker_card(ui, "mouse_sens", "sens", "", true);
-        self.toggle_card(ui, "invert_y", "invert", "invert_note", true);
-        head(ui, self.t("grp_pad"), false);
-        self.toggle_card(ui, "ds_triggers", "triggers", "triggers_note", true);
-        banner(ui, self.t("pad_note"), false);
-    }
-
-    fn page_advanced(&mut self, ui: &mut egui::Ui) {
-        head(ui, self.t("grp_debug"), true);
-        self.toggle_card(ui, "perf_panel", "perf", "perf_note", true);
-        head(ui, self.t("grp_audio"), false);
-        self.picker_card(ui, "audio_lock", "audio_lock", "audio_lock_note", true);
-        head(ui, self.t("grp_pipelines"), false);
-        self.toggle_card(ui, "pipelines_all", "all_pipes", "all_pipes_note", true);
-        self.picker_card(ui, "pipeline_wait", "wait", "wait_note", true);
-        head(ui, self.t("grp_draws"), false);
-        self.picker_card(ui, "mesh_batch", "mesh_batch", "mesh_batch_note", true);
-        head(ui, self.t("grp_extra"), false);
-        let mut extra = self.s.get("extra").to_owned();
-        egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(self.t("extra_title")).font(title_font()));
-            ui.add(egui::Label::new(RichText::new(self.t("extra")).font(desc()).color(c::SUB)).wrap());
-            ui.add_space(6.0);
-            ui.add_sized(vec2(ui.available_width(), 32.0), egui::TextEdit::singleline(&mut extra).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)));
-        });
-        self.s.set("extra", extra.trim());
-    }
-
-    fn page_tools(&mut self, ui: &mut egui::Ui) {
-        let keys = ["b_open", "b_zip", "b_clear", "b_reset", "b_check", "b_export", "b_import"];
-        let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0).fold(120.0, f32::max);
-        let layer = self.root.layer.clone();
-        head(ui, self.t("grp_files"), true);
-        let mut act = "";
-        card(ui, self.t("t_logs"), self.t("t_logs_note"), true, |ui| {
-            if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
-                act = "logs";
-            }
-        });
-        card(ui, self.t("t_zip"), self.t("t_zip_note"), true, |ui| {
-            if button(ui, self.t("b_zip"), false, bw, 32.0).clicked() {
-                act = "zip";
-            }
-        });
-        card(ui, self.t("t_saves"), self.t("t_saves_note"), true, |ui| {
-            if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
-                act = "saves";
-            }
-        });
-        card(ui, self.t("t_cache"), self.t("t_cache_note"), true, |ui| {
-            if button(ui, self.t("b_clear"), false, bw, 32.0).clicked() {
-                act = "cache";
-            }
-        });
-        // F10's settings as one .ini to share, the same file F10 > Export settings writes.
-        head(ui, self.t("grp_share"), false);
-        let sharing = self.share_rx.is_some();
-        card(ui, self.t("t_export"), self.t("t_export_note"), true, |ui| {
-            if ui.add_enabled_ui(!sharing, |ui| button(ui, self.t("b_export"), false, bw, 32.0)).inner.clicked() {
-                act = "export";
-            }
-        });
-        card(ui, self.t("t_import"), self.t("t_import_note"), true, |ui| {
-            if ui.add_enabled_ui(!sharing, |ui| button(ui, self.t("b_import"), false, bw, 32.0)).inner.clicked() {
-                act = "import";
-            }
-        });
-        head(ui, self.t("grp_launcher"), false);
-        card(ui, self.t("t_reset"), self.t("t_reset_note"), true, |ui| {
-            if button(ui, self.t("b_reset"), false, bw, 32.0).clicked() {
-                act = "reset";
-            }
-        });
-        card(ui, self.t("t_page"), self.t("t_page_note"), true, |ui| {
-            if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
-                act = "page";
-            }
-        });
-        let note = format!(
-            "{}{}",
-            fmt(self.t("upd_current"), &[&self.root.version]),
-            match &self.check {
-                Check::Idle => String::new(),
-                Check::Checking(_) => self.t("upd_checking").to_owned(),
-                Check::Latest => self.t("upd_latest").to_owned(),
-                Check::New(r) => fmt(self.t("upd_new"), &[&r.version_text()]),
-                Check::Failed(e) => fmt(self.t("upd_failed"), &[e]),
-                Check::Dev => self.t("upd_dev").to_owned(),
-            }
-        );
-        let upd_label = match &self.check {
-            Check::New(r) => fmt(self.t("b_update"), &[&r.version_text()]),
-            _ => self.t("b_check").to_owned(),
-        };
-        let can = !matches!(self.check, Check::Dev | Check::Checking(_)) && self.task.is_none();
-        card(ui, self.t("t_update"), &note, true, |ui| {
-            ui.add_enabled_ui(can, |ui| {
-                if button(ui, &upd_label, false, bw, 32.0).clicked() {
-                    act = "update";
-                }
-            });
-        });
-        if let Some(task) = &self.task
-            && let Work::Update(_) = task.work
-        {
-            let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
-            banner(ui, &format!("… {p}"), false);
-        }
-        if matches!(act, "logs" | "saves" | "zip" | "cache" | "export" | "import") && layer.is_none() {
-            self.say(self.t("m_no_layer"), Kind::Warning);
-            return;
-        }
-        match act {
-            "logs" | "saves" => {
-                if let Some(l) = layer {
-                    let d = l.home.join(if act == "logs" { "logs" } else { "data" });
-                    let _ = std::fs::create_dir_all(&d);
-                    paths::open(&d.display().to_string());
-                }
-            }
-            "zip" => {
-                if let Some(l) = layer
-                    && services::log_zip(&l).is_none()
-                {
-                    self.say(self.t("m_no_zip"), Kind::Warning);
-                }
-            }
-            "cache" => {
-                if let Some(l) = layer {
-                    if paths::game_running() {
-                        self.say(self.t("m_close_game"), Kind::Warning);
-                    } else {
-                        let ask = fmt(self.t("m_clear"), &[&paths::folder_mb(&l.home.join("cache")).to_string()]);
-                        self.ask(ask, Kind::Question, Then::ClearCache(l));
-                    }
-                }
-            }
-            "reset" => self.ask(self.t("m_reset"), Kind::Question, Then::Reset),
-            "export" | "import" => self.start_share(act == "export"),
-            "page" => paths::open(paths::REPO_URL),
-            "update" => self.on_update(),
-            _ => {}
-        }
-    }
-}
-
-use egui::Widget as _;
-
+include!("highlights.rs");
+include!("interior.rs");
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.first_frames(&ctx);
         self.poll(&ctx);
         let enter = self.keys(&ctx);
-        let nav_w = {
-            let widest = PAGES.iter().map(|p| ctx.fonts_mut(|f| f.layout_no_wrap(self.t(p.1).to_owned(), head_font(11.5), c::TEXT).size().x)).fold(0.0, f32::max);
-            let hint = ctx.fonts_mut(|f| f.layout_no_wrap("Ctrl+6".to_owned(), small(), c::TEXT).size().x);
-            (56.0 + widest + 18.0 + hint + 16.0).max(200.0)
-        };
-        egui::Panel::top("header").exact_size(66.0).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| self.header(ui));
-        egui::Panel::top("stripe").exact_size(2.0).frame(egui::Frame::new().fill(c::ACCENT)).show(ui, |_| {});
-        egui::Panel::bottom("footer").exact_size(66.0).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| self.footer(ui, &ctx, nav_w));
-        egui::Panel::left("nav").exact_size(nav_w).resizable(false).frame(egui::Frame::new().fill(c::SIDE)).show(ui, |ui| self.nav(ui));
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(c::PAGE)).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                egui::Frame::new().inner_margin(egui::Margin { left: 24, right: 24, top: 12, bottom: 12 }).show(ui, |ui| {
-                    ui.set_width((ui.available_width()).max(360.0));
-                    match self.page {
-                        0 => self.page_game(ui),
-                        1 => self.page_display(ui),
-                        2 => self.page_quality(ui),
-                        3 => self.page_controls(ui),
-                        4 => self.page_advanced(ui),
-                        _ => self.page_tools(ui),
-                    }
-                });
-            });
-        });
-        self.s.set("last_tab", PAGES[self.page].0);
-        if enter && self.root.layer.is_some() {
+        self.shell(ui,&ctx);
+        if (self.updating() || matches!(self.task.as_ref().map(|t|&t.work),Some(Work::Lab { .. }))) && ctx.input(|i|i.viewport().close_requested()){ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);}
+        if enter && self.page!=7 && self.page!=5 && self.root.layer.is_some() {
             self.play(&ctx, 0);
         }
         if let Some(then) = self.show_dialog(&ctx) {
@@ -1786,48 +1117,20 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         if self.s != self.saved {
-            let _ = self.s.save(&self.root.ini());
+            if let Err(err)=self.s.save(&self.root.ini()){self.say(err.to_string(),Kind::Error);}
             self.saved = self.s.clone();
         }
     }
 }
 
-/// The window's icon: the accent's rounded square with a white C (32 x 32).
-pub fn window_icon() -> egui::IconData {
-    let n = 32usize;
-    let mut rgba = vec![0u8; n * n * 4];
-    let mix = |a: f32, b: f32, k: f32| a + (b - a) * k.clamp(0.0, 1.0);
-    for y in 0..n {
-        for x in 0..n {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            // A rounded square (radius 9), dark violet.
-            let (cx, cy) = (fx.clamp(9.0, 23.0), fy.clamp(9.0, 23.0));
-            if (fx - cx).powi(2) + (fy - cy).powi(2) > 81.0 {
-                continue;
-            }
-            let (dx, dy) = (fx - 16.0, fy - 16.0);
-            let r = (dx * dx + dy * dy).sqrt();
-            // The orb: violet, a cyan rim, a white spark; a glow around it.
-            let (mut cr, mut cg, mut cb) = (17.0, 15.0, 32.0);
-            let glow = (1.0 - (r - 9.0) / 6.0).clamp(0.0, 1.0) * 0.45;
-            cr = mix(cr, 124.0, glow);
-            cg = mix(cg, 77.0, glow);
-            cb = mix(cb, 255.0, glow);
-            if r <= 9.0 {
-                let k = r / 9.0;
-                cr = mix(150.0, 124.0, k);
-                cg = mix(110.0, 77.0, k);
-                cb = 255.0;
-            }
-            if (8.0..=9.5).contains(&r) {
-                (cr, cg, cb) = (86.0, 204.0, 242.0);
-            }
-            if ((fx - 13.0).powi(2) + (fy - 13.0).powi(2)).sqrt() <= 2.6 {
-                (cr, cg, cb) = (255.0, 255.0, 255.0);
-            }
-            let i = (y * n + x) * 4;
-            rgba[i..i + 4].copy_from_slice(&[cr as u8, cg as u8, cb as u8, 255]);
-        }
-    }
-    egui::IconData { rgba, width: n as u32, height: n as u32 }
+pub fn window_icon()->egui::IconData {
+    let im=image::load_from_memory(include_bytes!("../assets/vista.png")).expect("embedded icon").into_rgba8();
+    egui::IconData{width:im.width(),height:im.height(),rgba:im.into_raw()}
 }
+include!("vista.rs");
+include!("news.rs");
+include!("lab_ui.rs");
+include!("center.rs");
+
+
+

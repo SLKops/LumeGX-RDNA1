@@ -501,6 +501,12 @@ impl FileId {
             time: meta.last_write_time(),
         })
     }
+
+    /// The path as the title gave it, in lower case: what a failed request
+    /// names its file by (`dstorage::fail`).
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
 }
 
 fn fnv(bytes: &[u8]) -> u64 {

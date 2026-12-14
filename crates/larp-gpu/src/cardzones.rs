@@ -483,15 +483,21 @@ pub(crate) struct Sending {
     submission: u64,
     clock: u64,
     behind: u8,
+    delivery: crate::submitgap::Trace,
 }
 
 impl Sending {
     /// A submission about to go to host queue `queue`.
     fn now(host: &crate::host::Host, queue: usize) -> Self {
         static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+        let before = if crate::submitgap::on() && queue == crate::queues::GRAPHICS {
+            crate::timeline::now()
+        } else { 0 };
+        let clock = host.queue_clock(queue).map_or(0, |(now, _)| now);
         Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
-            clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
+            clock,
+            delivery: crate::submitgap::Trace::calibrated(before),
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
         }
     }
@@ -500,13 +506,15 @@ impl Sending {
 thread_local! {
     /// How the submission this thread prepares was sent, from its first
     /// lists' send on.
-    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0 }) };
+    static SENT: Cell<Sending> = const { Cell::new(Sending {
+        submission: 0, clock: 0, behind: 0, delivery: crate::submitgap::Trace::EMPTY
+    }) };
 }
 
 /// Before lists of the submission this thread prepares go to host queue
 /// `queue`: noted at the first of them, for the time between lists
 /// ([`between`]). With the sums on only.
-pub(crate) fn sending(host: &crate::host::Host, queue: usize) {
+pub(crate) fn sending(host: &crate::host::Host, queue: usize, number: u64, count: usize) {
     if !times() {
         return;
     }
@@ -517,12 +525,18 @@ pub(crate) fn sending(host: &crate::host::Host, queue: usize) {
         // not the next submission.
         WAITS[queue].store(0, Ordering::Relaxed);
     }
+    crate::timeline::links::record(|| crate::timeline::links::Row {
+        event: "send", host: number, card: SENT.get().submission, queue: queue as u32,
+        data: [count as u64, u64::from(SENT.get().behind), 0, 0], ..Default::default()
+    });
 }
 
 /// What [`sending`] noted for the submission this thread prepared, for its
 /// flight, which lands its lists with it ([`landed`]).
-pub(crate) fn sent_at() -> Sending {
-    SENT.take()
+pub(crate) fn sent_at(delivery: crate::submitgap::Trace) -> Sending {
+    let mut sent = SENT.take();
+    sent.delivery.finish(delivery);
+    sent
 }
 
 /// In a submission's preparing on host queue `queue`, once the lists of
@@ -544,12 +558,17 @@ pub(crate) fn layers_before(run: usize, queue: usize) {
 /// placed yet behind every title list, in the order the queues run them
 /// (the sends ahead first). For its flight, which lands them
 /// ([`layers_landed`]).
-pub(crate) fn layers_sent(runs: usize, queue: usize) -> Vec<Layer> {
+pub(crate) fn layers_sent(runs: usize, queue: usize, delivery: crate::submitgap::Trace) -> Vec<Layer> {
     if !on() {
         return Vec::new();
     }
     layers_before(runs, queue);
     let mut layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    if crate::submitgap::on() {
+        for layer in layers.iter_mut().filter(|layer| layer.ahead) {
+            layer.sent.delivery.ahead(delivery, queue);
+        }
+    }
     layers.sort_by_key(|l| (l.at.unwrap_or(0), !l.ahead));
     layers
 }
@@ -577,7 +596,7 @@ pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: Sending) 
     let n = layers.iter().take_while(|l| l.at.unwrap_or(0) <= run).count();
     let done: Vec<Layer> = layers.drain(..n).collect();
     for layer in &done {
-        landed_on(layer.queue, &layer.zones, if layer.ahead { layer.sent } else { sent });
+        landed_on(layer.queue, &layer.zones, if layer.ahead { layer.sent } else { sent }, 0);
     }
     SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(done);
 }
@@ -623,11 +642,11 @@ pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
     if !on() {
         return;
     }
-    landed_on(queue, &list.zones, sent);
+    landed_on(queue, &list.zones, sent, if crate::timeline::links::on() { list.id() } else { 0 });
 }
 
 /// [`landed`] for a list whose marks are `zones`.
-fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
+fn landed_on(queue: usize, zones: &OnList, sent: Sending, list: u64) {
     let m = zones.marks();
     let Some(stamps) = m.stamps.as_ref().filter(|_| m.closed == m.marks.len() + 1) else {
         return;
@@ -646,6 +665,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
             end = end.max(t[m.closed]);
         }
         SPANS[queue].lock().unwrap_or_else(|e| e.into_inner()).spans.push(Span {
+            list,
             start: t[0],
             end,
             sent,
@@ -711,6 +731,7 @@ const BETWEEN: &str = "between lists";
 /// A list landed on a host queue: its first and last timestamp, how it was
 /// sent, and the name of its last mark.
 struct Span {
+    list: u64,
     start: u64,
     end: u64,
     sent: Sending,
@@ -736,6 +757,7 @@ static SPANS: [Mutex<Spans>; 2] =
 #[derive(Default)]
 struct Gaps {
     all: Sum,
+    delivery: crate::submitgap::Breakdown,
     /// Between two lists of one submission.
     inside: Sum,
     /// Before a submission's first list, until the submission was sent:
@@ -780,7 +802,7 @@ const SENT_LATE_MS: u64 = 1;
 /// sending thread before the call that sends, so what the host's own
 /// queueing of the call takes counts as time the queue had the list.
 /// `late`: [`SENT_LATE_MS`] in the queue's ticks.
-fn between(queue: usize, late: u64) -> Gaps {
+fn between(queue: usize, late: u64, hz: u64) -> Gaps {
     let mut spans = SPANS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let mut landed = std::mem::take(&mut spans.spans);
     landed.sort_unstable_by_key(|s| s.start);
@@ -789,16 +811,26 @@ fn between(queue: usize, late: u64) -> Gaps {
         if spans.reach != 0 && s.start > spans.reach {
             let gap = s.start - spans.reach;
             gaps.all.add(gap);
+            let link = |event, before, after| crate::timeline::links::record(|| crate::timeline::links::Row {
+                event, list: s.list, card: s.sent.submission, queue: queue as u32,
+                data: [before, after, hz, u64::from(s.sent.behind)], ..Default::default()
+            });
             let had = if s.sent.submission != 0 && s.sent.submission == spans.submission {
                 gaps.inside.add(gap);
+                link("inside", 0, gap);
                 gap
             } else if s.sent.clock == 0 {
                 gaps.unknown.add(gap);
+                link("unknown", gap, 0);
                 0
             } else {
                 let cut = s.sent.clock.clamp(spans.reach, s.start);
                 gaps.unsent.add(cut - spans.reach);
+                if queue == crate::queues::GRAPHICS && crate::submitgap::on() {
+                    gaps.delivery.add(cut - spans.reach, hz, s.sent.delivery, s.sent.clock > s.start);
+                }
                 gaps.sent.add(s.start - cut);
+                link("gap", cut - spans.reach, s.start - cut);
                 let behind = usize::from(s.sent.behind & 7);
                 gaps.sent_behind[behind].add(s.start - cut);
                 let lead = spans.reach.saturating_sub(s.sent.clock);
@@ -847,7 +879,7 @@ pub(crate) fn report() {
     let mut stood: Vec<String> = Vec::new();
     for queue in 0..2 {
         let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
-        let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
+        let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000), hz.unwrap_or(0));
         let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
         };
@@ -875,6 +907,9 @@ pub(crate) fn report() {
         gap(gaps.all, format!("{BETWEEN}{tag}"));
         gap(gaps.inside, format!("{BETWEEN}: lists of one submission{tag}"));
         gap(gaps.unsent, format!("{BETWEEN}: a submission not yet sent{tag}"));
+        if queue == crate::queues::GRAPHICS && crate::submitgap::on() {
+            gaps.delivery.report(frames);
+        }
         gap(gaps.sent, format!("{BETWEEN}: a submission sent and not begun{tag}"));
         for (behind, s) in gaps.sent_behind.into_iter().enumerate() {
             if s.stretches > 0 {

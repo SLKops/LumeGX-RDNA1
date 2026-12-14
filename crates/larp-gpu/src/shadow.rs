@@ -68,6 +68,9 @@ pub(crate) struct Shadow {
     copied: Mutex<Vec<u64>>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
+    /// Last whole-heap refresh, encoded as frame + 1. Dies with this
+    /// shadow, unlike the old process-wide table of expired copy IDs.
+    heap_frame: AtomicU64,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Pending>,
@@ -1777,7 +1780,28 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
+    /// The pass is already serialized by the heap's picks lock. Keep
+    /// the monotonic check for callers that observed different frames
+    /// before taking the lock. Watched ranges are always requested.
+    pub(crate) fn claim_heap_refresh(&self, frame: u64) -> bool {
+        if !self.unwatched() {
+            return true;
+        }
+        let stamp = frame.saturating_add(1);
+        if self.heap_frame.load(Ordering::Relaxed) >= stamp {
+            return false;
+        }
+        self.heap_frame.store(stamp, Ordering::Relaxed);
+        true
+    }
+
+    #[cfg(not(feature = "diagnostics"))]
+    pub(crate) fn open_upload(&self) -> Option<&Arc<crate::bufobj::Object>> {
+        self.uploaded.as_ref().filter(|object| object.lock_open())
+    }
+
     /// The copy's own number (see the field).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
@@ -1955,6 +1979,7 @@ impl Shadow {
             len,
             copied: Mutex::new(vec![0; pages as usize]),
             watched: AtomicU8::new(0),
+            heap_frame: AtomicU64::new(0),
             pending: Mutex::default(),
             flights: Mutex::default(),
             before: Mutex::default(),

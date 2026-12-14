@@ -19,6 +19,8 @@ use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+pub(crate) mod links;
+
 #[inline]
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -112,6 +114,19 @@ pub fn list_begin() {
     }
 }
 
+/// Snapshot the same counters as list_close before it consumes the thread-local start.
+pub(crate) fn link_close(list: crate::object::This) {
+    links::record(|| {
+        let (t0, busy, commands, _) = LIST_AT.get().unwrap_or((0, BUSY.get(), CMDS.get(), 0));
+        links::Row {
+            event: "close",
+            list: crate::list::host_list(list).map_or(0, |h| h.id()),
+            data: [t0, CMDS.get() - commands, BUSY.get() - busy, 0],
+            ..Default::default()
+        }
+    });
+}
+
 /// The calling thread closes its list (call after the close's hook guard has gone).
 pub fn list_close() {
     if !on() {
@@ -193,6 +208,7 @@ pub(crate) fn window() {
     if !on() {
         return;
     }
+    links::window();
     let mut events = EVENTS.lock().unwrap_or_else(|e| e.into_inner());
     let last = events.iter().map(|e| e.tag).max().unwrap_or(0);
     if last < 3 {
@@ -264,14 +280,18 @@ pub(crate) fn window() {
     tracing::info!("frame timeline (LARP_FRAME_TIMELINE) over {} frames, mean/p90 in ms (counts and concurrency as they are): {}", rows.len(), text.join("; "));
 }
 
+fn file_path() -> std::path::PathBuf {
+    std::env::var_os("LARP_FRAME_TIMELINE_FILE").map(std::path::PathBuf::from).unwrap_or_else(|| {
+        std::env::var_os("LARP_DATA_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("frame-timeline.csv")
+    })
+}
+
 fn write_file(events: &[Ev]) {
     use std::io::Write;
     static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
     let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
     if file.is_none() {
-        let path = std::env::var_os("LARP_FRAME_TIMELINE_FILE").map(std::path::PathBuf::from).unwrap_or_else(|| {
-            std::env::var_os("LARP_DATA_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("frame-timeline.csv")
-        });
+        let path = file_path();
         *file = std::fs::File::create(&path).ok().map(|mut f| {
             let _ = writeln!(f, "kind,tag,tid,t0_ns,t1_ns,arg,extra");
             tracing::info!(path = %path.display(), "frame timeline: events written here (LARP_FRAME_TIMELINE)");
