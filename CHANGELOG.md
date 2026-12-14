@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Changed
-- **No-sun deferred lighting replaced** (14/12/2026): our own form of `48e74d16cbfa45e3` (100 VGPRs, was 201), about 1.4 ms faster on the jail save at 1440p.
+- **Deferred lighting replaced** (14/12/2026): our own forms of `48e74d16cbfa45e3` (no sun; 100 VGPRs, was 201; about 1.4 ms faster on the jail save at 1440p) and `1cd9bc634417a981` (sun; 100 VGPRs, was 186).
 - **Plain legacy multiplies** (14/12/2026): `LARP_LEGACY_MUL_PLAIN` on by default (`0` keeps the console's
   0 x anything = 0). Mesh records' vertex shader loads only what the pixel program reads
   (`LARP_RECORDS_VS_BY_USE`, on). About 2.7 ms faster on the city cinematic at 1440p.

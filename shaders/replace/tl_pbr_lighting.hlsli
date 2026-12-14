@@ -1,6 +1,7 @@
 // Clustered deferred lighting, a full-screen pixel program of the title's TL_PS_*_PBR_MATERIAL_* family.
 // Written from the console listing of 48e74d16cbfa45e3 (TL_PS_NoDir_PBR_MATERIAL_STANDARD); byte offsets in
-// the comments are that listing's. The title's program and the translation keep ~40 values live through the
+// the comments are that listing's. TL_SUN adds the directional light of the variants with one
+// (1cd9bc634417a981, PBR_MATERIAL_STANDARD): tl_pbr_sun.hlsli. The title's program and the translation keep ~40 values live through the
 // light loop; this one is laid out so the loop holds only what it reads.
 //
 // Interface (the translation's): user data b0 space0, 12 dwords (dword 8 table A, dword 9 table B);
@@ -392,6 +393,9 @@ PSOut tl_main(float4 frag)
 
     // ---- caustic light (0x1470-0x1588) ----
     float3 dacc = 0.0f, tacc = 0.0f, sacc = 0.0f; // tacc is scaled by sss once after the loop
+#ifdef TL_SUN
+    #include "tl_pbr_sun.hlsli"
+#endif
     if (causA > 0.0f) {
         float wz = P.z - wc.z;
         float u = exp2(0.25f * log2(asfloat(0x3903126fu) * wz));
@@ -409,7 +413,7 @@ PSOut tl_main(float4 frag)
         float o2 = om * om;
         o2 = o2 * o2;
         c = (asfloat(0x3ca3d70au) + (asfloat(0x3f7ae148u) * om) * o2) * c;
-        dacc = float3(((s2 * v12c.x) * lut.x) * c, ((s2 * v12c.y) * lut.y) * c, ((s2 * v12c.z) * lut.z) * c);
+        dacc = mad(float3((s2 * v12c.x) * lut.x, (s2 * v12c.y) * lut.y, (s2 * v12c.z) * lut.z), c, dacc);
     }
 
     // ---- clustered lights (0x158c-0x39fc) ----
