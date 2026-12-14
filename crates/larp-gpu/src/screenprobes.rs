@@ -36,8 +36,8 @@
 //! The title's units: the light is stored x 1 / k (the 16-byte buffer the
 //! filter reads at t0+23: k, 1 / k, 8, 1 / 8); the upscaler's colour is in
 //! the same unit (pre-exposure 1), scaled from last frame's k (t0+38) to
-//! this frame's. Records: word 0 pixel x in bits 0-10, y in 13-23, flags in
-//! 24-31 (bit 31: traced); word 1 the linear view depth (negative: none);
+//! this frame's. Records: word 0 pixel x in bits 0-12, y in 13-25 (as the
+//! title's gathers read them), flags in 26-31 (bit 31: traced); word 1 the linear view depth (negative: none);
 //! word 2 the world normal's bytes (255 x (n / 2 + 1 / 2)), z up. The camera
 //! (ActivateProbes' t1+1, 288 bytes): A and B at 8 (depth = A / (B + 1 - d)),
 //! the ray basis's rows at 16, 28 and 40 (camera-relative world direction of
@@ -445,6 +445,8 @@ uint pack_normal(float3 n, uint rest) {
 }
 
 // The mean colour of the sky seen last frame (where this frame's depth is 0), carried over when none is seen.
+// Kept in the scene's own units (last frame's colour x its k), so frames of other exposures in between
+// do not leave it in a stale unit; the trace brings it to this frame's (x 1 / k).
 groupshared float4 sky_sum[256];
 [numthreads(256, 1, 1)]
 void sky_mean(uint3 tid : SV_GroupThreadID)
@@ -465,9 +467,10 @@ void sky_mean(uint3 tid : SV_GroupThreadID)
         if (tid.x < w) sky_sum[tid.x] += sky_sum[tid.x + w];
         GroupMemoryBarrierWithGroupSync();
     }
-    if (tid.x == 0 && sky_sum[0].w >= 8) {
+    float k = asfloat(k_before.Load(0));
+    if (tid.x == 0 && sky_sum[0].w >= 8 && k > 0 && k < 1e20) {
         float4 old = asfloat(sky.Load4(0));
-        float3 now = sky_sum[0].rgb / sky_sum[0].w;
+        float3 now = sky_sum[0].rgb / sky_sum[0].w * k;
         float3 kept = old.w > 0 && all(old.rgb == old.rgb) ? lerp(old.rgb, now, 0.2) : now;
         sky.Store4(0, asuint(float4(kept, 1)));
     }
@@ -501,7 +504,7 @@ void place(uint3 id : SV_DispatchThreadID)
     uint2 tile = uint2(t % across, t / across);
     float3 ps[4];
     float3 ns[4];
-    ps[0] = position(r, float2(b.x & 0x7ff, (b.x >> 13) & 0x7ff), zb, size);
+    ps[0] = position(r, float2(b.x & 0x1fff, (b.x >> 13) & 0x1fff), zb, size);
     ns[0] = unpack_normal(b.z);
     uint have = 1;
     for (uint k = 0; k < 4 && have < 4; k++) {
@@ -566,7 +569,7 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     float2 size = render_size();
     float3x3 r = basis();
     float3x3 inv = inverse3(r);
-    int2 pixel = int2(w.x & 0x7ff, (w.x >> 13) & 0x7ff);
+    int2 pixel = int2(w.x & 0x1fff, (w.x >> 13) & 0x1fff);
     float3 n = unpack_normal(w.z);
     float3 dir = texel_direction(tid.xy, n);
     float3 origin = position(r, pixel, z, size) + n * (0.02 + 0.004 * z);
@@ -601,28 +604,26 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     float lum = dot(light, float3(0.2126, 0.7152, 0.0722));
     logs[gi] = hit ? float2(log2(max(lum, 1e-4)), 1) : 0;
     GroupMemoryBarrierWithGroupSync();
-    if (gi == 0) {
-        float2 s = 0;
-        for (uint k = 0; k < 64; k++) s += logs[k];
-        logs[0] = s;
+    for (uint a = 32; a > 0; a >>= 1) {
+        if (active && gi < a) logs[gi] += logs[gi + a];
+        GroupMemoryBarrierWithGroupSync();
     }
-    GroupMemoryBarrierWithGroupSync();
     float cap = logs[0].y > 0 ? 8 * exp2(logs[0].x / logs[0].y) : 0;
     if (hit && lum > cap) light *= cap / lum;
     hits[gi] = hit ? float4(light, 1) : 0;
     GroupMemoryBarrierWithGroupSync();
-    if (gi == 0) {
-        float4 s = 0;
-        for (uint k = 0; k < 64; k++) s += hits[k];
-        hits[0] = s;
+    for (uint b = 32; b > 0; b >>= 1) {
+        if (active && gi < b) hits[gi] += hits[gi + b];
+        GroupMemoryBarrierWithGroupSync();
     }
-    GroupMemoryBarrierWithGroupSync();
     float4 own = hits[0];
     float3 hit_mean = own.w > 0 ? own.rgb / own.w : 0;
     if (active && !hit) {
         bool inside = has_stencil != 0 && (stencil[clamp(pixel, 0, hi)].g & stencil_bits) != 0;
         float4 seen_sky = asfloat(sky.Load4(0));
-        float3 sky_mean = seen_sky.w > 0 && all(seen_sky.rgb == seen_sky.rgb) ? seen_sky.rgb * scale : 0;
+        float inv_k = asfloat(k_now.Load(4));
+        bool sky_ok = seen_sky.w > 0 && all(seen_sky.rgb == seen_sky.rgb) && inv_k > 0 && inv_k < 1e20;
+        float3 sky_mean = sky_ok ? seen_sky.rgb * inv_k : 0;
         if (inside && sky_crossed && have_history != 0) {
             // Out through a window or a door to the sky seen there: daylight comes in.
             light = history[min(sky_at / 2, int2(hsize) - 1)].rgb * scale;
@@ -641,9 +642,12 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     if (active) image[uint2((p & 255) * 8 + tid.x, (p >> 8) * 8 + tid.y)] = e5(light);
     lights[gi] = float4(light, 1);
     GroupMemoryBarrierWithGroupSync();
+    for (uint c = 32; c > 1; c >>= 1) {
+        if (active && gi < c) lights[gi] += lights[gi + c];
+        GroupMemoryBarrierWithGroupSync();
+    }
     if (gi == 0 && active) {
-        float3 s = 0;
-        for (uint k = 0; k < 64; k++) s += lights[k].rgb;
+        float3 s = lights[0].rgb + lights[1].rgb;
         means.Store(p * 4, e5(s / 64));
         uint shift = (p & 1) * 16;
         uint old;
