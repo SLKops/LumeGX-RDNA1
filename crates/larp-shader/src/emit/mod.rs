@@ -119,6 +119,8 @@ mod rect;
 mod sampler;
 mod shader;
 mod threading;
+mod unseen_old;
+pub use unseen_old::{same_loads, trim_guards};
 pub mod validator;
 mod wave;
 

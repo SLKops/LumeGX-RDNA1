@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Changed
+- **Fewer lane selects in translated programs** (14/12/2026): `LARP_TRIM_GUARDS` and `LARP_SAME_LOADS`,
+  both on by default. Shadow masks and tiled lighting about 4.7 ms faster on the jail save at 1440p.
+- **Exposure histogram replaced** (14/12/2026): our own form of `fd46520032208bed`, about 0.4 ms faster.
 - **Shadow cascades translated, not replaced** (14/12/2026): the hand-ported replacement of
   `CS_ShadowRenderTiledCascades` (`191ecaed66eea3b1`, 165 VGPRs) is taken out; the translator's own
   form (71 VGPRs) runs instead. On an RX 5700 XT the pass goes from about 4.3 to 0.65 ms a frame

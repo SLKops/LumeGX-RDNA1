@@ -627,6 +627,9 @@ struct Lower<'a> {
     span: Option<Span>,
     /// A guard and "the wave is not gone" together, by DXIL block and guard.
     live_guards: HashMap<(usize, V), V>,
+    /// Guarded VGPR writes (their new values) whose old value no lane reads: written without
+    /// the pick ([`super::unseen_old`], `LARP_TRIM_GUARDS=1`).
+    unseen_old: HashSet<Value>,
     /// The round mode of 16-bit float results (MODE bits 3:2) each IR block starts with, and
     /// the one in force at the instruction being lowered ([`round16`]).
     round16: Vec<Option<u8>>,
@@ -3425,6 +3428,7 @@ impl<'a> Lower<'a> {
             gone_own: None,
             span: None,
             live_guards: HashMap::new(),
+            unseen_old: HashSet::new(),
             round16: round16(p),
             mode16: Some(0),
             ray_queries: HashMap::new(),
@@ -4036,6 +4040,10 @@ impl<'a> Lower<'a> {
                 }
             }
             self.ways = crate::ir::ways(p);
+        }
+        if super::unseen_old::trim_guards() && self.exchange.is_none() && !self.split_lds && self.halves.is_none() {
+            let gone: Vec<bool> = self.inner.iter().map(Option::is_some).collect();
+            self.unseen_old = super::unseen_old::unseen_old(p, self.x.st, &self.x.res, &gone);
         }
         self.cur = self.s.entry;
         self.find_sections();
@@ -6490,6 +6498,8 @@ impl<'a> Lower<'a> {
         if free && matches!(reg, Reg::V(_)) {
             self.free.insert(new, x);
         }
+        // no lane reads the old value ([`super::unseen_old`])
+        let guard = guard.filter(|_| !self.unseen_old.contains(&new));
         let x = match (guard, reg) {
             (Some(g), Reg::V(_)) => {
                 let old = self.kept(inst, reg, false);
@@ -6579,6 +6589,8 @@ impl<'a> Lower<'a> {
             return Err("a float result outside a VGPR");
         };
         let reg = Reg::V(reg);
+        // no lane reads the old value ([`super::unseen_old`])
+        let guard = guard.filter(|_| inst.write(reg).is_none_or(|new| !self.unseen_old.contains(&new)));
         match (guard, Self::sdwa_dst(inst), inst.write(reg)) {
             // The register's new value as a float too, which its float reads take as it is.
             (None, None, Some(new)) => {
@@ -10112,6 +10124,9 @@ impl<'a> Lower<'a> {
     /// the same in every lane. A handle made from a descriptor that is not
     /// alike is marked non-uniform (`NonUniformResourceIndex`).
     fn joined_alike(&self, src: &Source) -> bool {
+        if super::unseen_old::same_loads() && self.same_address(src) {
+            return true;
+        }
         match src {
             Source::Phi { block, args } => {
                 let whole = |q: &usize| self.whole_blocks.as_ref().is_some_and(|w| w.get(*q).copied().unwrap_or(false));
@@ -10121,6 +10136,22 @@ impl<'a> Lower<'a> {
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => false,
             Source::Loaded { .. } | Source::Built { .. } | Source::Constant(_) => true,
         }
+    }
+
+    /// Whether every source `src` may pick is a load of the same descriptor dwords at one
+    /// address fixed in the code (the same root parameter and offset, no computed term): a
+    /// lane gets the same handle whichever path it took, so a join of them is alike in every
+    /// lane however the lanes split before it (the console compiler reloads a descriptor on
+    /// each path of a branch).
+    fn same_address(&self, src: &Source) -> bool {
+        let mut seen: Option<(Address, u8)> = None;
+        src.leaves().iter().all(|leaf| match leaf {
+            Source::Loaded { load, first } => match self.scalar.get(load) {
+                Some(a) if a.dynamic.is_none() => *seen.get_or_insert((*a, *first)) == (*a, *first),
+                _ => false,
+            },
+            _ => false,
+        })
     }
 
     /// The heap slot of the view handle with `props` that `index`, the

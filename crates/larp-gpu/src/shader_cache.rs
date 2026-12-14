@@ -145,6 +145,12 @@ fn host_values(hash: &mut blake3::Hasher) {
     if larp_shader::emit::legacy_mul_plain() {
         hash.update(b"LARP_LEGACY_MUL_PLAIN=1");
     }
+    if larp_shader::emit::trim_guards() {
+        hash.update(b"LARP_TRIM_GUARDS=1");
+    }
+    if larp_shader::emit::same_loads() {
+        hash.update(b"LARP_SAME_LOADS=1");
+    }
 }
 
 /// The digest (hex) of this host's translation settings ([`host_values`]):
