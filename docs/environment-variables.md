@@ -73,7 +73,8 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_LOAD_X4` | `0`, `1` | `1` | Scalar buffer loads read up to four dwords at a time. |
 | `LARP_NATIVE_HALF` | `0`, `1` | `1` where the card has native 16-bit ops | The console's 16-bit float math as real half math instead of f32 math rounded back. Part of the shader cache key. |
 | `LARP_HALF_CONVERT` | `0`, `1` | `1` where the startup check passes | f32 to f16 narrowing by the card's own conversions (to nearest: the plain one, or toward zero rounded by its remainder), each used only if a check at startup shows it gives the console's bits. Part of the shader cache key. |
-| `LARP_LEGACY_MUL_PLAIN` | `0`, `1` | `0` | `1`: the legacy multiply as a plain multiply. Faster, but 0 x inf gives NaN. Part of the shader cache key. |
+| `LARP_LEGACY_MUL_PLAIN` | `0`, `1` | `1` | The legacy multiply as a plain multiply (faster; 0 x inf gives NaN). `0` keeps the console's product. Part of the shader cache key. |
+| `LARP_RECORDS_VS_BY_USE` | `0`, `1` | `1` | The mesh records vertex shader loads only the components the pixel program reads. |
 | `LARP_TRIM_GUARDS` | `0`, `1` | `1` | `1`: guarded register writes whose old value no lane reads skip the keep-old-value select. Part of the shader cache key. |
 | `LARP_SAME_LOADS` | `0`, `1` | `1` | `1`: a descriptor joined from loads at one fixed address counts as alike in every lane, so branches before it stay per lane. Part of the shader cache key. |
 | `LARP_ROOT_DENY_UNUSED` | `0`, `1` | `1` on AMD | AMD cards only. Graphics root signatures deny the stages a pipeline lacks; `0` keeps them all visible (#5401).

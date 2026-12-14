@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Changed
+- **Plain legacy multiplies** (14/12/2026): `LARP_LEGACY_MUL_PLAIN` on by default (`0` keeps the console's
+  0 x anything = 0). Mesh records' vertex shader loads only what the pixel program reads
+  (`LARP_RECORDS_VS_BY_USE`, on). About 2.7 ms faster on the city cinematic at 1440p.
 - **Fewer lane selects in translated programs** (14/12/2026): `LARP_TRIM_GUARDS` and `LARP_SAME_LOADS`,
   both on by default. Shadow masks and tiled lighting about 4.7 ms faster on the jail save at 1440p.
 - **Exposure histogram replaced** (14/12/2026): our own form of `fd46520032208bed`, about 0.4 ms faster.

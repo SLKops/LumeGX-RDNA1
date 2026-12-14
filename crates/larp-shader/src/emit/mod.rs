@@ -261,11 +261,12 @@ pub fn load_x4() -> bool {
     *ON.get_or_init(|| !std::env::var("LARP_LOAD_X4").is_ok_and(|v| v.trim() == "0"))
 }
 
-/// `LARP_LEGACY_MUL_PLAIN=1` translates every `v_mul_legacy_f32` as a plain multiply. Faster,
-/// but `0 * inf` gives NaN where the console gives 0. The shader cache keys on it.
+/// Every `v_mul_legacy_f32` as a plain multiply: faster, but `0 * inf` gives NaN where the
+/// console gives 0. On by default; `LARP_LEGACY_MUL_PLAIN=0` keeps the console's product.
+/// The shader cache keys on it.
 pub fn legacy_mul_plain() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_LEGACY_MUL_PLAIN").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("LARP_LEGACY_MUL_PLAIN").map_or(true, |v| v.trim() != "0"))
 }
 
 /// The clean-up passes that run over a translated program before it is

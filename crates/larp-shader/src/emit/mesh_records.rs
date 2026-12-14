@@ -293,6 +293,27 @@ fn outputs(layout: &MeshRecordLayout, ps_inputs: &[SigElement]) -> Result<Vec<(S
     Ok(out)
 }
 
+/// Of an `ISG1` part: each element's name, index and read mask (absolute columns).
+fn read_masks(part: &[u8]) -> Vec<(String, u32, u8)> {
+    let u32_at = |at: usize| part.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let (Some(count), Some(base)) = (u32_at(0), u32_at(4)) else { return Vec::new() };
+    (0..count as usize)
+        .filter_map(|i| {
+            let at = base as usize + 32 * i;
+            let name_at = u32_at(at + 4)? as usize;
+            let name = part.get(name_at..)?.split(|&b| b == 0).next()?;
+            Some((String::from_utf8_lossy(name).into_owned(), u32_at(at + 8)?, *part.get(at + 25)?))
+        })
+        .collect()
+}
+
+/// The records vertex shader loads only the attribute components the pixel program reads.
+/// On by default; `LARP_RECORDS_VS_BY_USE=0` loads every component.
+fn vs_by_use() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RECORDS_VS_BY_USE").map_or(true, |v| v.trim() != "0"))
+}
+
 /// Opt-in for non-indexed triangle-list records only. A plain record vertex
 /// knows its corner. The rasterizer applies the pixel input's interpolation.
 pub fn records_corner_weights(ps: &[u8]) -> bool {
@@ -327,6 +348,19 @@ pub fn mesh_records_vs(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> Result<H
     };
     let outputs = outputs(layout, &ps_inputs)?;
     let weights = ps.is_some_and(records_corner_weights);
+    // An attribute component the pixel program never reads is written as zero, not loaded.
+    let read = match ps {
+        Some(bytes) if vs_by_use() => match Container::parse(bytes)?.part(FourCC::ISG1) {
+            Some(part) => read_masks(part.data),
+            None => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    let read_of = |e: &SigElement| {
+        read.iter()
+            .find(|(n, i, _)| e.kind == 0 && n.eq_ignore_ascii_case(&e.name) && *i == e.index)
+            .map_or(0xF, |&(_, _, m)| m >> e.col)
+    };
     let mut s = Shader::new(false);
     let input = |name: &str, kind: u8, row: u32| SigElement {
         name: name.into(),
@@ -453,15 +487,19 @@ pub fn mesh_records_vs(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> Result<H
             Source::Zero => (None, 0, 0),
         };
         let n = e.cols.min(cols);
-        let loaded: Option<Vec<V>> = match from {
+        let wanted = read_of(e);
+        let loaded: Option<Vec<Option<V>>> = match from {
             Some((item, count)) if n > 0 => Some(
                 (0..u32::from(n))
                     .map(|k| {
+                        if wanted & (1 << k) == 0 {
+                            return None;
+                        }
                         let off = s.m.i32((first + k) * count);
                         let dword = s.m.bin(live, Bin::Add, item, off);
                         let at = at_dword(&mut s, live, dword);
                         let l = load(&mut s, live, at, 0b1);
-                        s.m.extract(live, l, 0)
+                        Some(s.m.extract(live, l, 0))
                     })
                     .collect(),
             ),
@@ -469,8 +507,8 @@ pub fn mesh_records_vs(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> Result<H
         };
         for col in 0..e.cols {
             match &loaded {
-                Some(l) if col < n => {
-                    let f = l[usize::from(col)];
+                Some(l) if col < n && l[usize::from(col)].is_some() => {
+                    let f = l[usize::from(col)].expect("loaded");
                     store(&mut s, live, id, col, e.comp, f);
                 }
                 _ if e.comp == 9 => store(&mut s, live, id, col, 9, fzero),
