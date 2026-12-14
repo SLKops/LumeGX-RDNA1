@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Changed
+- **Shadow cascades translated, not replaced** (14/12/2026): the hand-ported replacement of
+  `CS_ShadowRenderTiledCascades` (`191ecaed66eea3b1`, 165 VGPRs) is taken out; the translator's own
+  form (71 VGPRs) runs instead. On an RX 5700 XT the pass goes from about 4.3 to 0.65 ms a frame
+  (runs 131/132, same save and route), with no visible difference in the sun's shadows.
 - **Screen-probe light without ray tracing** (13/12/2026): on cards without ray queries the screen
   probe rays (`ActivateRays` through `RayMiss`, about 5.5 ms a frame on an RX 5700 XT) are left out.
   Our pass writes their filters' outputs instead: it places the extra probes, traces each probe's 64

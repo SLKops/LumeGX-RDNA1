@@ -152,5 +152,20 @@ fn replacements() {
             failed.push(e);
         }
     }
+    // A built replacement whose source is gone is removed: the layer reads every file here.
+    for entry in std::fs::read_dir(&out).into_iter().flatten().flatten() {
+        let built = entry.path();
+        let (Some(name), Some(kind)) =
+            (built.file_stem().and_then(|s| s.to_str()), built.extension().and_then(|e| e.to_str()))
+        else {
+            continue;
+        };
+        let source = sources.join(format!("{name}.{}", if kind == "dxil" { "hlsl" } else { kind }));
+        if matches!(kind, "dxil" | "views" | "interface") && profile(name).is_some() && !source.exists() {
+            if let Err(e) = std::fs::remove_file(&built) {
+                failed.push(format!("{}: {e}", built.display()));
+            }
+        }
+    }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
 }
