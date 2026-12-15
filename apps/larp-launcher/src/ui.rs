@@ -705,7 +705,7 @@ impl App {
                 .map(|v| ((*v).to_owned(), if *v == "1.0" { format!("{} ({})", self.num(v), t("v_sens_default")) } else { self.num(v) }))
                 .collect(),
             "audio_lock" => vec![("auto".into(), t("v_auto")), ("on".into(), t("v_on")), ("off".into(), t("v_off"))],
-            "mesh_batch" => vec![("32".into(), format!("32 ({})", t("v_default"))), ("64".into(), "64".into()), ("128".into(), "128".into())],
+            "mesh_batch" => vec![("32".into(), format!("128 ({})", t("v_default"))), ("64".into(), "64".into()), ("128".into(), "128".into())],
             "pipeline_wait" => vec![("off".into(), t("v_off_f")), ("4".into(), "4 ms".into()), ("8".into(), "8 ms".into()), ("16".into(), "16 ms".into())],
             _ => Vec::new(),
         };

@@ -5,6 +5,87 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- **Phone screen lit** (15/12/2026): the screen path of `909d7b7af414d9e0` (material 24) follows the frame's exposure where the title's colour does not already, so the phone reads indoors, outdoors and in cutscenes (`LARP_PHONE_SCREEN` 1, 2 or 4, default 2; `0` keeps the title's code, black without ray tracing). Its lamp path is left as the title's; the setting keys only that program's cache entry.
+- **Composite replaced** (15/12/2026): our own form of `6318f669e4f17d65` (identical output on a recorded frame; 0.70 to 0.33 ms in the prologue at 1440p).
+- **Depth twins kept** (15/12/2026): a list leaves out the copies between a depth texture and its twins when they already hold the same (about 0.2 to 0.35 ms at 1440p; `LARP_TWIN_KEEP=0` makes every copy).
+- **Uploaded copies packed** (15/12/2026): small uploaded title copies are placed in shared zeroed heaps instead of each being committed (about 450 MB less lost to 256 KiB rounding; `LARP_PACK_UPLOADED=0` commits each). The card memory line also reports how full the streamed texture heaps are.
+- **Structured exits for the scattering gathers** (15/12/2026): `LARP_STRUCTURED_EXITS` on by default for the five `CS_Gather_Classified` programs (one wave more each; 1.10 to 1.29 times as fast in a replay, same output). About 0.2 ms a frame at 1440p. `0` turns it off.
+- **Deferred lighting replaced** (14/12/2026): our own forms of `48e74d16cbfa45e3` (no sun; 100 VGPRs, was 201; about 1.4 ms faster in the prologue at 1440p) and `1cd9bc634417a981` (sun; 100 VGPRs, was 186).
+- **Cloth lighting and shadow masks replaced** (15/12/2026): `21e71a8255a23fba`, `78a7a69c077ecfdc` (sheen; about 119 VGPRs, was 235/248) and the shadow masks `5cf00dc39042edaf`, `0a5ecfee6b79e13b` (structured exits; 128 and 119 VGPRs, was 256 and 203). About 1 ms faster in a shop at 1440p.
+- **Plain legacy multiplies** (14/12/2026): `LARP_LEGACY_MUL_PLAIN` on by default (`0` keeps the console's
+  0 x anything = 0). Mesh records' vertex shader loads only what the pixel program reads
+  (`LARP_RECORDS_VS_BY_USE`, on). About 2.7 ms faster on the city cinematic at 1440p.
+- **Fewer lane selects in translated programs** (14/12/2026): `LARP_TRIM_GUARDS` and `LARP_SAME_LOADS`,
+  both on by default. Shadow masks and tiled lighting about 4.7 ms faster in the prologue at 1440p.
+- **Exposure histogram replaced** (14/12/2026): our own form of `fd46520032208bed`, about 0.4 ms faster.
+- **Shadow cascades translated, not replaced** (14/12/2026): the hand-ported replacement of
+  `CS_ShadowRenderTiledCascades` (`191ecaed66eea3b1`, 165 VGPRs) is taken out; the translator's own
+  form (71 VGPRs) runs instead. On an RX 5700 XT the pass goes from about 4.3 to 0.65 ms a frame
+  (same save and route), with no visible difference in the sun's shadows.
+- **Screen-probe light without ray tracing** (13/12/2026): on cards without ray queries the screen
+  probe rays (`ActivateRays` through `RayMiss`, about 5.5 ms a frame on an RX 5700 XT) are left out.
+  Our pass writes their filters' outputs instead: it places the extra probes, traces each probe's 64
+  directions against the scene depth, takes last frame's lit colour where a ray hits, the sky in
+  view where it leaves through an opening, and the probe's own mean of hits inside rooms (bit 3 of
+  the scene stencil). The title's gathers, temporal filter and lighting use that light as their
+  own. About 0.3 ms a frame; the probe chain goes from about 7.5 to 2.5 ms. The ambient fill no
+  longer draws while it runs; its light levels still feed the holds. `LARP_SCREEN_PROBES=title`
+  keeps the title's programs, `LARP_SCREEN_PROBES_TRACE=0` gives back the fill.
+- **Light holds on cards without ray tracing** (13/12/2026): the particles' light volume is held at
+  twice the light around it (it was the blue haze and floating specks in rooms) and missed
+  reflections at the light around them (`LARP_HOLD_PARTICLES`, `LARP_HOLD_REFLECTIONS`).
+- **Mesh records: corner weights and partial-sum clamps** (13/12/2026): plain records draws whose
+  pixel shader reads barycentrics get them from the vertex shader instead of a geometry stage
+  (`LARP_RECORDS_CORNER_WEIGHTS`, set by `play-rx5700xt.cmd`), and the clamps add a batch's costs
+  in eight partial sums (`LARP_CLAMP_PARTIALS=0` for the old walk). About 1.2 ms a frame less on an
+  RX 5700 XT.
+- **Mesh batches set less** (13/12/2026): a batch's replay leaves out the root arguments and the
+  pipeline the item before set the same (`LARP_MESH_SKIP_BINDS`), and a gathered execution no
+  longer sets its pipelines before the replay does (`LARP_MESH_DEFER_PIPELINE`). Less of the
+  recording threads' time.
+- **Mesh records: less work for what is not drawn** (13/12/2026): the vertex shader drops a culled
+  primitive before it reads its values, and the compute pass writes its index list only with
+  `LARP_MESH_RECORDS_INDEXED=1`. A primitive's edge flags are left out of its vertex indices
+  (`LARP_MESH_EDGE_FLAGS=0` for the old reading). Shaders are translated again once.
+- **Mesh records batches** (12/12/2026): records are stored component-major; batched
+  `ExecuteIndirect`s no longer set a root argument; viewport, scissor, blend, depth bounds and
+  stencil changes no longer end a batch unless the value changes; direct mesh dispatches join the
+  batch; the records buffer is split in two halves so only every other batch waits; and a batch's
+  clamps run in one dispatch per argument buffer. Each part can be turned off (see
+  `docs/environment-variables.md`).
+- **Up to 128 mesh executions a batch** (12/12/2026), up from 32. In the city most batches ended
+  only because they were full. The largest batch took 62 MB of its 128 MB half. About +1.5 to
+  +2.5 fps in the heaviest scenes on an RX 5700 XT.
+- **Fog local lights left out on cards without ray tracing** (12/12/2026): the fog's lamp glow
+  cost about 4.3 ms a frame. `LARP_FOG_LOCAL_LIGHTS=1` keeps it.
+- **Cheaper shader forms on AMD** (12/12/2026): a legacy multiply by a constant is one exact
+  multiply-add, constants stay float constants, AMD's own max/min, fract and clamp, a sign test
+  on raw offsets, no 2 GB offset clamp, and four-dword buffer loads. Shaders are translated again
+  once.
+- **Native half math** (12/12/2026): on cards with native 16-bit shader ops the console's
+  16-bit float math runs as half math instead of f32 math plus a long rounding sequence. The
+  face rig's matrix programs drop from about 30,000-58,000 card instructions to 1,500-2,600.
+- **Half conversions by the card** (12/12/2026): a startup check runs the card's f32 to f16
+  conversions on the edge cases, and native half math into the subnormal range, and compares
+  them with the console's bits; only what matches is used. On AMD the plain round-to-nearest
+  conversion rounds toward zero, so rounding to nearest is the card's toward-zero conversion
+  rounded by its remainder (about 17 operations instead of 43). The main mesh pixel shader goes
+  from 4,316 to 3,060 card instructions, the tree imposters from 4,222 to 3,005. Shaders are
+  translated again once.
+- `LARP_MESH_STEPS` now names what ended each mesh batch, and `LARP_CARD_TIMES` reports the most
+  records-buffer bytes one batch took.
+
+### From larpcity/larp (picked, 12/12/2026)
+- Loader: `monitorx`/`mwaitx` patched in place, `insertq` run natively (#5559, #5616, #4362), and
+  the fence spin at `+0x4FB0AD0` waits on its address (#4477, #5602). Frame prep in the city went
+  from 5.9 to 2.6 ms.
+- GPU: redundant barriers merged, static root SRVs (#5497), allocators kept on their thread
+  (#5573), and AMD root signatures (#5401). About +1 fps in heavy scenes. The pipeline cache is
+  rebuilt once.
+- Shader fixes: #2068, #3641, #2095, #4584, #4916, #5918, #3832, #1837. Every program is
+  translated again once.
+
 ### Added
 - **Counts by the title's render phase** (11/12/2026, diagnostics): `LARP_PHASE_COUNTS=1` prints per frame each
   phase's draws, mesh dispatches, indirect executions and dispatches, its recording threads' time and the part
