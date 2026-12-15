@@ -79,6 +79,8 @@ pub(crate) struct Usage {
     pub wave_ops: bool,
     /// A 64-bit integer, as a result or an operand.
     pub int64: bool,
+    /// A half or a 16-bit integer, as a result or an operand (native low precision).
+    pub native_half: bool,
     /// A typed load of several components from a UAV.
     pub typed_uav_loads: bool,
     /// A handle from the view heap.
@@ -1273,6 +1275,7 @@ impl Module {
         let mut u = Usage::default();
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
+        let narrow = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
         let mut call_kind = Vec::with_capacity(self.funcs.len());
         let mut annotate_id = None;
         for (idx, f) in self.funcs.iter().enumerate() {
@@ -1324,6 +1327,8 @@ impl Module {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
                 for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                u.native_half |= narrow(inst.ty);
+                for_each_operand(&inst.op, |v| u.native_half |= narrow(self.type_of(v)));
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };
