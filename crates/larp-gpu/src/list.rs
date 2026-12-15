@@ -283,6 +283,16 @@ pub(crate) fn timing() -> bool {
     record_times()
 }
 
+/// [`with_state_lazy`] for a command of kind `site`. The callee decides itself whether to end
+/// the mesh batch.
+pub(crate) fn with_state_lazy_at(
+    this: This,
+    site: usize,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
+) {
+    with_state_as_at(this, false, site, f);
+}
+
 /// [`with_state`] of a command of kind `site` ([`SITES`]).
 pub(crate) fn with_state_at(
     this: This,
@@ -306,7 +316,7 @@ fn with_state_as_at(
     let census = crate::census::wanted(site);
     if record_times() || census {
         let started = std::time::Instant::now();
-        let pipeline = with_state_timed(this, flush, f);
+        let pipeline = with_state_timed(this, flush, site, f);
         if record_times() {
             recorded(site, started);
         }
@@ -314,12 +324,17 @@ fn with_state_as_at(
             crate::census::note(site, pipeline, started);
         }
     } else {
-        with_state_timed(this, flush, f);
+        with_state_timed(this, flush, site, f);
     }
 }
 
 /// Runs `f` on the list's state; the pipeline bound after it (for the census).
-fn with_state_timed(this: This, flush: bool, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) -> usize {
+fn with_state_timed(
+    this: This,
+    flush: bool,
+    site: usize,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
+) -> usize {
     let Some(list) = host_list(this) else { return 0 };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -327,7 +342,13 @@ fn with_state_timed(this: This, flush: bool, f: impl FnOnce(&crate::host::HostLi
     let state = unsafe { &(*this.cast::<List>()).state };
     let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
     if flush {
-        crate::meshsteps::reason(crate::meshsteps::Ctr::R_COMMAND);
+        use crate::meshsteps::Ctr;
+        crate::meshsteps::reason(match site {
+            SITE_DRAW | SITE_INDEXED => Ctr::R_DRAW,
+            SITE_DISPATCH => Ctr::R_DISPATCH,
+            SITE_STATE => Ctr::R_TARGETS,
+            _ => Ctr::R_COMMAND,
+        });
         state.flush_mesh(list);
     }
     f(list, &mut state);
@@ -1182,10 +1203,11 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             None
         }
         1 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                host(b.first)?
+            first: {
+                // An aliasing barrier: no depth texture's twins are known to
+                // hold what it does any more.
+                list.twin_forget(None);
+                if b.first.is_null() { b.first } else { host(b.first)? }
             },
             second: if b.second == 0 {
                 0
@@ -2236,7 +2258,7 @@ extern "system" fn ignored_state(_: This) {}
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 mod state {
-    use super::{This, with_state, with_state_at, with_state_lazy};
+    use super::{This, with_state_at, with_state_lazy, with_state_lazy_at};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -2251,7 +2273,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
-        with_state_at(this, super::SITE_STATE, |list, s| s.set_topology(list, topology));
+        with_state_lazy_at(this, super::SITE_STATE, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
         this: This,
@@ -2260,22 +2282,22 @@ mod state {
     ) {
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
-        with_state_at(this, super::SITE_STATE, |list, s| s.set_viewports(list, items(viewports, count)));
+        with_state_lazy_at(this, super::SITE_STATE, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-        with_state_at(this, super::SITE_STATE, |list, s| s.set_scissors(list, items(rects, count)));
+        with_state_lazy_at(this, super::SITE_STATE, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
-        with_state(this, |list, s| {
+        with_state_lazy(this, |list, s| {
             // SAFETY: the title passes four floats or null.
             s.set_blend_factor(list, unsafe { factor.as_ref() })
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-        with_state_at(this, super::SITE_STATE, |list, s| s.set_stencil_ref(list, reference));
+        with_state_lazy_at(this, super::SITE_STATE, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
-        with_state_at(this, super::SITE_STATE, |list, s| s.set_depth_bounds(list, min, max));
+        with_state_lazy_at(this, super::SITE_STATE, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
         with_state_lazy(this, |_, s| s.set_quad_mask(mask));
@@ -2479,7 +2501,7 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
-        with_state_at(this, super::SITE_MESH, |list, s| s.dispatch_mesh(list, x));
+        with_state_lazy_at(this, super::SITE_MESH, |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -2499,7 +2521,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
-        with_state_at(this, super::SITE_MESH, |list, s| s.dispatch_mesh(list, x));
+        with_state_lazy_at(this, super::SITE_MESH, |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
