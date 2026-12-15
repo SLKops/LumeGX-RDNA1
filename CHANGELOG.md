@@ -6,6 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Changed
+- **Phone screen lit** (15/12/2026): the screen path of `909d7b7af414d9e0` (material 24) follows the frame's exposure where the title's colour does not already, so the phone reads indoors, outdoors and in cutscenes (`LARP_PHONE_SCREEN` 1, 2 or 4, default 2; `0` keeps the title's code, black without ray tracing). Its lamp path is left as the title's; the setting keys only that program's cache entry.
 - **Composite replaced** (15/12/2026): our own form of `6318f669e4f17d65` (identical output on a recorded frame; 0.70 to 0.33 ms on the jail save at 1440p).
 - **Depth twins kept** (15/12/2026): a list leaves out the copies between a depth texture and its twins when they already hold the same (about 0.2 to 0.35 ms at 1440p; `LARP_TWIN_KEEP=0` makes every copy).
 - **Uploaded copies packed** (15/12/2026): small uploaded title copies are placed in shared zeroed heaps instead of each being committed (about 450 MB less lost to 256 KiB rounding; `LARP_PACK_UPLOADED=0` commits each). The card memory line also reports how full the streamed texture heaps are.
