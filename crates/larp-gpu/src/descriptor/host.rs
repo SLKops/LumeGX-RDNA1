@@ -1684,6 +1684,99 @@ impl HostHeap {
         crate::shows::wrote(self.cpu(index), None, "null");
     }
 
+    /// Makes slot `index` (a dynamic one) a view of mip 0 of `texture`, a
+    /// single-sampled 2D or 3D texture, made by larp and not from a record
+    /// of the title's: `unordered` an unordered access view as `format`,
+    /// else a shader resource view of a 2D texture's first slice, read as
+    /// one channel (`format` ignored: a depth or typeless format is read as
+    /// its first channel). False, and the slot untouched, for a texture
+    /// those views do not fit.
+    pub(crate) fn texture_view_at(&self, index: u32, texture: &ID3D12Resource, unordered: bool, format: DXGI_FORMAT) -> bool {
+        let Some(host) = host() else { return false };
+        // SAFETY: a live resource.
+        let desc = unsafe { texture.GetDesc() };
+        let volume = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        if desc.SampleDesc.Count != 1 || !(volume || desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+            return false;
+        }
+        let at = self.cpu(index);
+        if unordered {
+            if desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+                return false;
+            }
+            let (dimension, view) = if volume {
+                let w = D3D12_TEX3D_UAV { MipSlice: 0, FirstWSlice: 0, WSize: u32::from(desc.DepthOrArraySize) };
+                (D3D12_UAV_DIMENSION_TEXTURE3D, D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture3D: w })
+            } else if desc.DepthOrArraySize == 1 {
+                let t = D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 };
+                (D3D12_UAV_DIMENSION_TEXTURE2D, D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: t })
+            } else {
+                return false;
+            };
+            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: format, ViewDimension: dimension, Anonymous: view };
+            // SAFETY: a slot of our heap and a live texture with unordered
+            // access.
+            unsafe { host.device.CreateUnorderedAccessView(texture, None::<&ID3D12Resource>, Some(&desc), at) };
+        } else {
+            let format = match desc.Format {
+                DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_R32_FLOAT => DXGI_FORMAT_R32_FLOAT,
+                DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_D24_UNORM_S8_UINT => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+                DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => {
+                    DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+                }
+                DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_R16_UNORM => DXGI_FORMAT_R16_UNORM,
+                DXGI_FORMAT_R16_FLOAT => DXGI_FORMAT_R16_FLOAT,
+                _ => return false,
+            };
+            // (The program reads a Texture2D.)
+            if volume || desc.DepthOrArraySize != 1 {
+                return false;
+            }
+            let t = D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 };
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: t },
+            };
+            // SAFETY: a slot of our heap and a live texture.
+            unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+        }
+        crate::shows::wrote(at, Some(texture), "as a view larp made of a texture");
+        self.set_shift(index, 0);
+        self.keep_shown(index, texture);
+        true
+    }
+
+    /// Makes slot `index` (a dynamic one) a shader resource view of no 2D
+    /// texture, one float channel: reads give zeros.
+    pub(crate) fn null_texture_view_at(&self, index: u32) {
+        self.keep(index, None);
+        self.set_shift(index, 0);
+        let Some(host) = host() else { return };
+        let t = D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 };
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_FLOAT,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: t },
+        };
+        // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+        unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.cpu(index)) };
+        crate::shows::wrote(self.cpu(index), None, "null");
+    }
+
+    /// Makes slot `index` (a dynamic one) the unordered access view `desc`
+    /// of `texture`, made by larp.
+    pub(crate) fn unordered_view_at(&self, index: u32, texture: &ID3D12Resource, desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) {
+        let Some(host) = host() else { return };
+        // SAFETY: a slot of our heap and a live texture the description fits.
+        unsafe { host.device.CreateUnorderedAccessView(texture, None::<&ID3D12Resource>, Some(desc), self.cpu(index)) };
+        crate::shows::wrote(self.cpu(index), Some(texture), "as a view larp made of a texture");
+        self.set_shift(index, 0);
+        self.keep_shown(index, texture);
+    }
+
     /// The shader-visible handle of slot `index`.
     pub(crate) fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         D3D12_GPU_DESCRIPTOR_HANDLE {

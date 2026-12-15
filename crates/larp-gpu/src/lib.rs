@@ -123,6 +123,8 @@ mod shader_manifest;
 pub mod shader_replace;
 pub mod sharpen;
 mod ambient;
+mod standin;
+mod blackout;
 mod screenprobes;
 mod exposure;
 mod postsweep;
