@@ -9265,7 +9265,7 @@ fn readable(
                 }
             }
         }
-        (View::Unordered(resource, _, _), ResourceType::Uav) => {
+        (View::Unordered(resource, _, uav), ResourceType::Uav) => {
             #[cfg(feature = "diagnostics")]
             if found == drawstat::OTHER {
                 found = drawstat::TEXTURE_UNORDERED;
@@ -9292,7 +9292,10 @@ fn readable(
                     // twin's, which holds what the texture does from the
                     // title's barrier into that layout on
                     // (`HostList::twin_in`).
-                    Some(twin) => list.holds_twin(twin),
+                    Some(twin) => {
+                        list.holds_twin(twin);
+                        list.twin_wrote(copy, crate::resource::twin_view_planes(twin, uav.as_ref()));
+                    }
                     None => CAST_USE.with_borrow_mut(|c| c.wrote(*resource)),
                 }
             }

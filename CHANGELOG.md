@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Changed
+- **Composite replaced** (15/12/2026): our own form of `6318f669e4f17d65` (identical output on a recorded frame; 0.70 to 0.33 ms on the jail save at 1440p).
+- **Depth twins kept** (15/12/2026): a list leaves out the copies between a depth texture and its twins when they already hold the same (about 0.2 to 0.35 ms at 1440p; `LARP_TWIN_KEEP=0` makes every copy).
+- **Uploaded copies packed** (15/12/2026): small uploaded title copies are placed in shared zeroed heaps instead of each being committed (about 450 MB less lost to 256 KiB rounding; `LARP_PACK_UPLOADED=0` commits each). The card memory line also reports how full the streamed texture heaps are.
 - **Structured exits for the scattering gathers** (15/12/2026): `LARP_STRUCTURED_EXITS` on by default for the five `CS_Gather_Classified` programs (one wave more each; 1.10 to 1.29 times as fast in a replay, same output). About 0.2 ms a frame at 1440p. `0` turns it off.
 - **Deferred lighting replaced** (14/12/2026): our own forms of `48e74d16cbfa45e3` (no sun; 100 VGPRs, was 201; about 1.4 ms faster on the jail save at 1440p) and `1cd9bc634417a981` (sun; 100 VGPRs, was 186).
 - **Cloth lighting and shadow masks replaced** (15/12/2026): `21e71a8255a23fba`, `78a7a69c077ecfdc` (sheen; about 119 VGPRs, was 235/248) and the shadow masks `5cf00dc39042edaf`, `0a5ecfee6b79e13b` (structured exits; 128 and 119 VGPRs, was 256 and 203). About 1 ms faster in a shop at 1440p.

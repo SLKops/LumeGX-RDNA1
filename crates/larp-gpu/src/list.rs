@@ -1203,10 +1203,11 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             None
         }
         1 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                host(b.first)?
+            first: {
+                // An aliasing barrier: no depth texture's twins are known to
+                // hold what it does any more.
+                list.twin_forget(None);
+                if b.first.is_null() { b.first } else { host(b.first)? }
             },
             second: if b.second == 0 {
                 0
