@@ -10,6 +10,9 @@ thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
     /// ([`Shader::heap_handle`]), for tests.
     pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// [`Module::listing`] of the last module finished on this thread, after
+    /// its clean-up, for tests.
+    pub(crate) static LISTING: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -225,6 +228,8 @@ pub(crate) mod flags {
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
     pub const INT64: u64 = 1 << 20;
+    /// Native 16-bit types: UseNativeLowPrecision and LowPrecisionPresent together.
+    pub const NATIVE_LOW_PRECISION: u64 = (1 << 23) | (1 << 5);
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
     /// Inline ray queries (`crate::emit::sites`).
@@ -518,7 +523,11 @@ impl Shader {
         // is bounded as before.
         let mut bounded_stack = [V::Const(0); 16];
         let bounded_heap: Vec<V>;
+        // AMD's driver bounds every buffer access itself (reads past the view give zeros), so the
+        // clamp only costs a min per access and blocks load merging there.
+        let clamp = !(super::raw_unclamped() && super::lower::host_is_amd());
         let args = match opcode {
+            _ if !clamp => args,
             // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
             // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
             // the first coordinate.
@@ -878,12 +887,21 @@ impl Shader {
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        // Joins a branch's region shares with code outside it get their own copies
+        // (`bitcode::joins`), on the cleaned module, which is cleaned again after.
+        if super::structured_exits_here() {
+            if passes != 0 {
+                self.m.optimise(passes);
+            }
+            self.m.split_joins();
+        }
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
+                (flags::NATIVE_LOW_PRECISION, used.native_half),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
@@ -894,6 +912,8 @@ impl Shader {
                 }
             }
         }
+        #[cfg(test)]
+        LISTING.with(|l| l.replace(self.m.listing()));
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1259,6 +1279,10 @@ impl Shader {
         }
         if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
             features |= 0x10_0000;
+        }
+        // D3D_SHADER_REQUIRES_NATIVE_16BIT_OPS
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = container::signature(&self.inputs, true);

@@ -376,6 +376,8 @@ mod gpu {
             if warp {
                 let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+            } else if let Some(adapter) = super::super::host::named_adapter() {
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
                 D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
                 if let Some(made) = &device
@@ -835,11 +837,51 @@ mod gpu {
         super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
         super::super::WIDENED.set(0);
         let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
+        let loads = same_loads_off();
         build_cs_with(body, false, [threads, 1, 1], wave64, true);
+        super::super::unseen_old::TEST_SAME_LOADS.set(loads);
         lower::TEST_HOST_WAVE32.set(was);
         let handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
         assert!(!handles.is_empty(), "no heap handle made");
         (handles, super::super::WIDENED.get())
+    }
+
+    /// The joins these tests make load one descriptor at one fixed address, which
+    /// `LARP_SAME_LOADS` takes as alike in every lane before any branch is widened: the tests of
+    /// the widening and its fallbacks run with it off, unless the test set it. Gives the
+    /// setting to put back.
+    fn same_loads_off() -> Option<bool> {
+        let was = super::super::unseen_old::TEST_SAME_LOADS.get();
+        super::super::unseen_old::TEST_SAME_LOADS.set(Some(was.unwrap_or(false)));
+        was
+    }
+
+    /// Runs `f` with `LARP_SAME_LOADS` on for this thread.
+    fn with_same_loads<T>(f: impl FnOnce() -> T) -> T {
+        let was = super::super::unseen_old::TEST_SAME_LOADS.replace(Some(true));
+        let out = f();
+        super::super::unseen_old::TEST_SAME_LOADS.set(was);
+        out
+    }
+
+    /// With `LARP_SAME_LOADS`, [`per_lane_skip`]'s join of two loads at one address is the
+    /// wave's one descriptor: uniform, and no branch is taken wave-wide, in a group of one wave
+    /// or of several, and on a wave64 program split across wave32 halves.
+    #[test]
+    fn a_join_of_loads_at_one_address_is_uniform_without_widening() {
+        with_same_loads(|| {
+            for (body, threads, wave64, host_wave32) in [
+                (per_lane_skip(), 32, false, false),
+                (per_lane_skip(), 128, false, true),
+                (per_lane_skip64(), 128, true, false),
+                (per_lane_skip64(), 64, true, true),
+            ] {
+                let (handles, widened) = translated(&body, threads, wave64, host_wave32);
+                let case = format!("{threads} threads, wave64 {wave64}, wave32 host {host_wave32}");
+                assert_eq!(widened, 0, "{case}: {handles:?}");
+                assert!(all_uniform(&handles), "{case}: {handles:?}");
+            }
+        });
     }
 
     /// [`translated`] for a wave32 program in a group of 32 threads.
@@ -1022,7 +1064,9 @@ mod gpu {
         let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
         super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
         super::super::WIDENED.set(0);
+        let loads = same_loads_off();
         let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
+        super::super::unseen_old::TEST_SAME_LOADS.set(loads);
         assert_eq!(shader.stage, HwStage::Ms);
         assert_eq!(super::super::WIDENED.get(), 0, "a mesh program is not widened");
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -1044,6 +1088,16 @@ mod gpu {
         body.push(s_or_exec(20));
         let handles = mesh_handles_of(&body);
         assert!(all_non_uniform(&handles), "{handles:?}");
+    }
+
+    /// With `LARP_SAME_LOADS`, the mesh program's join of two loads at one address is uniform.
+    #[test]
+    fn a_join_of_loads_at_one_address_in_a_mesh_program_is_uniform() {
+        let mut body = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(2)];
+        body.extend_from_slice(&s_load_dwordx4(12, 8));
+        body.push(s_or_exec(20));
+        let handles = with_same_loads(|| mesh_handles_of(&body));
+        assert!(all_uniform(&handles), "{handles:?}");
     }
 
     /// The control for [`a_descriptor_joined_after_a_per_lane_skip_in_a_mesh_program_is_non_uniform`]:

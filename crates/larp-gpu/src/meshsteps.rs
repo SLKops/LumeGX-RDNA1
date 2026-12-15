@@ -136,11 +136,29 @@ names! { Ctr, CTR_NAMES, NC,
     R_COMMAND = "flush reason: another command recorded (with_state_timed)",
     R_WAIT_CUT = "flush reason: a wait cuts the list",
     R_CLOSE = "flush reason: list close",
+    R_DRAW = "flush reason: a draw",
+    R_DISPATCH = "flush reason: a dispatch",
+    R_TARGETS = "flush reason: render targets set",
+    R_STATE_CHANGE = "flush reason: a viewport, scissor, blend, stencil or depth bounds change",
+    R_DIRECT = "flush reason: a direct mesh dispatch that could not join",
 }
 
 /// Why a flush happens, as a [`Ctr`] of the `R_*` ones.
-pub(crate) const REASONS: [Ctr; 8] =
-    [Ctr::R_UNKNOWN, Ctr::R_FULL, Ctr::R_HEAPS, Ctr::R_NONBATCH, Ctr::R_OTHER_INDIRECT, Ctr::R_COMMAND, Ctr::R_WAIT_CUT, Ctr::R_CLOSE];
+pub(crate) const REASONS: [Ctr; 13] = [
+    Ctr::R_UNKNOWN,
+    Ctr::R_FULL,
+    Ctr::R_HEAPS,
+    Ctr::R_NONBATCH,
+    Ctr::R_OTHER_INDIRECT,
+    Ctr::R_COMMAND,
+    Ctr::R_WAIT_CUT,
+    Ctr::R_CLOSE,
+    Ctr::R_DRAW,
+    Ctr::R_DISPATCH,
+    Ctr::R_TARGETS,
+    Ctr::R_STATE_CHANGE,
+    Ctr::R_DIRECT,
+];
 
 const DCALLS: usize = 17;
 const DCALL_NAMES: [&str; DCALLS] = [

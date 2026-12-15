@@ -404,6 +404,8 @@ mod tests {
                 if warp {
                     let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
                     D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                } else if let Some(adapter) = super::super::super::super::host::named_adapter() {
+                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
                 } else {
                     D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
                     if let Some(made) = &device
