@@ -58,6 +58,8 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("trim_guards", 1),
     // Descriptors joined from loads at one fixed address alike in every lane (on unless `LARP_SAME_LOADS=0`).
     ("same_loads", 1),
+    // Joins shared with code outside a branch's region split (`LARP_STRUCTURED_EXITS`).
+    ("structured_exits", 1),
 ];
 
 /// Whether this host takes the path of the revision named `name`; one not
@@ -77,6 +79,7 @@ fn takes(name: &str) -> bool {
         "empty_walks" => lower::empty_walks(),
         "trim_guards" => super::unseen_old::trim_guards(),
         "same_loads" => super::unseen_old::same_loads(),
+        "structured_exits" => super::structured_exits(),
         _ => true,
     }
 }

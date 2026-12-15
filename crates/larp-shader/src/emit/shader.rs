@@ -887,6 +887,14 @@ impl Shader {
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        // Joins a branch's region shares with code outside it get their own copies
+        // (`bitcode::joins`), on the cleaned module, which is cleaned again after.
+        if super::structured_exits_here() {
+            if passes != 0 {
+                self.m.optimise(passes);
+            }
+            self.m.split_joins();
+        }
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();

@@ -77,6 +77,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_RECORDS_VS_BY_USE` | `0`, `1` | `1` | The mesh records vertex shader loads only the components the pixel program reads. |
 | `LARP_TRIM_GUARDS` | `0`, `1` | `1` | `1`: guarded register writes whose old value no lane reads skip the keep-old-value select. Part of the shader cache key. |
 | `LARP_SAME_LOADS` | `0`, `1` | `1` | `1`: a descriptor joined from loads at one fixed address counts as alike in every lane, so branches before it stay per lane. Part of the shader cache key. |
+| `LARP_STRUCTURED_EXITS` | `0`, `1`, hash list | the five `CS_Gather_Classified` hashes | Splits joins that a branch's region shares with code outside it, so the driver keeps fewer values live. `0` off, `1` every program, a comma list of 16-digit program hashes those programs. Part of the shader cache key. |
 | `LARP_ROOT_DENY_UNUSED` | `0`, `1` | `1` on AMD | AMD cards only. Graphics root signatures deny the stages a pipeline lacks; `0` keeps them all visible (#5401).
 | `LARP_LANGUAGE` | `auto`, `en`, `de`, `fr`, `pl`, `tr`, `zh-CN`, `zh-TW` | `auto` (OS UI) | UI/overlay/CLI language (also switchable live in the `F10` menu or via `--lang`). |
 | `LARP_DSTORAGE_WORKERS` | `<1..64>` | logical cores (the LumeGX launcher: 4 on 5 to 8 logical cores) | Worker thread count for DirectStorage decompression. |

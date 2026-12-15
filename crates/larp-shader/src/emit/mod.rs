@@ -269,6 +269,70 @@ pub fn legacy_mul_plain() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_LEGACY_MUL_PLAIN").map_or(true, |v| v.trim() != "0"))
 }
 
+/// Joins a branch's region shares with code outside it split, so the driver's compiler gets
+/// structured regions (`bitcode::joins`). `LARP_STRUCTURED_EXITS`: unset the programs of
+/// [`STRUCTURED_EXITS_DEFAULT`]; `0` off; `1` every program; a list of program hashes (16 hex
+/// digits, by commas) those programs. Part of the translation and of the shader cache's key
+/// ([`structured_exits_key`]).
+pub fn structured_exits() -> bool {
+    !structured_exits_programs().is_empty()
+}
+
+/// [`structured_exits`]' programs: `[0]` for every program.
+fn structured_exits_programs() -> &'static [u64] {
+    #[cfg(test)]
+    if let Some(on) = TEST_STRUCTURED_EXITS.get() {
+        return if on { &[0] } else { &[] };
+    }
+    static ON: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    ON.get_or_init(|| parse_structured_exits(&std::env::var("LARP_STRUCTURED_EXITS").unwrap_or_default()))
+}
+
+/// The programs that take [`structured_exits`] when the switch is unset: the volumetric
+/// scattering gathers `CS_Gather_Classified_{10,18,2,0,8}`, one wave more each on an RX 5700 XT
+/// (replay: 1.10 to 1.29 times as fast, the same output).
+const STRUCTURED_EXITS_DEFAULT: &str = "ce30cb330ef34306,776d835da5ffa646,8bbcbda6008eaa37,c7feccae4e01e454,0184869d6e47e5fa";
+
+fn parse_structured_exits(value: &str) -> Vec<u64> {
+    match value.trim() {
+        "" => parse_structured_exits(STRUCTURED_EXITS_DEFAULT),
+        "0" => Vec::new(),
+        "1" => vec![0],
+        list => {
+            let mut v: Vec<u64> = list
+                .split(',')
+                .filter_map(|t| u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok())
+                .filter(|&h| h != 0)
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        }
+    }
+}
+
+/// Whether the program being translated on this thread takes [`structured_exits`].
+pub(crate) fn structured_exits_here() -> bool {
+    let programs = structured_exits_programs();
+    programs == [0] || programs.contains(&by_hash::current_hash())
+}
+
+/// [`structured_exits`] for the shader cache's key: `None` when off.
+pub fn structured_exits_key() -> Option<String> {
+    let programs = structured_exits_programs();
+    match programs {
+        [] => None,
+        [0] => Some("1".to_owned()),
+        list => Some(list.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",")),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`structured_exits`] on this thread, in place of the switch.
+    pub(crate) static TEST_STRUCTURED_EXITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a

@@ -151,6 +151,11 @@ fn host_values(hash: &mut blake3::Hasher) {
     if larp_shader::emit::same_loads() {
         hash.update(b"LARP_SAME_LOADS=1");
     }
+    if let Some(value) = larp_shader::emit::structured_exits_key() {
+        hash.update(b"LARP_STRUCTURED_EXITS=");
+        hash.update(value.as_bytes());
+        hash.update(&[0]);
+    }
 }
 
 /// The digest (hex) of this host's translation settings ([`host_values`]):
