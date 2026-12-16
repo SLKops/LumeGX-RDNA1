@@ -493,7 +493,8 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if s.get("pipeline_wait") != "off" {
         set(&mut e, "LARP_PIPELINE_WAIT_MS", s.get("pipeline_wait").into());
     }
-    // Mesh records gathered into batches (`LARP_MESH_RECORDS_BATCH`; 32 is the layer's own).
+    // Mesh records gathered into batches (`LARP_MESH_RECORDS_BATCH`). The first choice, kept as
+    // "32", sends nothing: the layer's own, 128 now.
     if matches!(s.get("mesh_batch"), "64" | "128") {
         set(&mut e, "LARP_MESH_RECORDS_BATCH", s.get("mesh_batch").into());
     }

@@ -2388,6 +2388,14 @@ pub(crate) fn buffer_copy_watched(
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
+/// The format of a buffer's unordered access view (unknown for others).
+pub(crate) fn buffer_view_format(view: &View) -> DXGI_FORMAT {
+    match view {
+        View::Unordered(_, _, Some(desc)) => uav_desc(desc).Format,
+        _ => DXGI_FORMAT_UNKNOWN,
+    }
+}
+
 fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
     let desc = uav_desc(words);
     // SAFETY: a buffer view's union member.

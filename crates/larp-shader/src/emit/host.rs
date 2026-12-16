@@ -66,8 +66,23 @@ fn err(e: windows::core::Error) -> String {
     e.message().to_string()
 }
 
+/// The adapter `LARP_HOST_ADAPTER` names by PCI vendor and device (`1002:731f`), for the tests
+/// on a machine whose default adapter is another.
+pub(crate) fn named_adapter() -> Option<IDXGIAdapter1> {
+    let want = std::env::var("LARP_HOST_ADAPTER").ok()?;
+    let mut ids = want.split(':').map(|x| u32::from_str_radix(x.trim(), 16).ok());
+    let (vendor, id) = (ids.next()??, ids.next()??);
+    // SAFETY: plain DXGI calls with valid out pointers.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        (0..).map_while(|i| factory.EnumAdapters1(i).ok()).find(|a| {
+            a.GetDesc1().is_ok_and(|d| d.VendorId == vendor && d.DeviceId == id)
+        })
+    }
+}
+
 impl Host {
-    /// The default adapter, or WARP with `LARP_WARP=1`.
+    /// The default adapter ([`named_adapter`] if set), or WARP with `LARP_WARP=1`.
     pub fn new() -> Result<Self, String> {
         let warp = std::env::var("LARP_WARP").is_ok_and(|v| v == "1");
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
@@ -87,6 +102,8 @@ impl Host {
                 let factory: IDXGIFactory4 =
                     CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
                 let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+            } else if let Some(adapter) = named_adapter() {
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
                 D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;

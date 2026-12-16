@@ -167,6 +167,11 @@ static HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static IN_HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Objects that took no private data, so are not counted (said once).
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
+/// Committed resources on the card of 64 KiB or more, and the bytes this driver adds
+/// by giving each a multiple of 256 KiB (not in the account).
+static ROUNDED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// [`ROUNDED`]'s bytes by pool.
+static ROUNDED_BY: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 fn add(pool: Pool, place: Place, bytes: u64) {
     BYTES[pool as usize][place as usize].fetch_add(bytes, Ordering::Relaxed);
@@ -188,7 +193,9 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         // SAFETY: a plain query on a live device.
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
-    tag(resource, pool, place_of(heap), bytes);
+    let place = place_of(heap);
+    let round = if place == Place::Card && bytes >= 64 << 10 { bytes.next_multiple_of(256 << 10) - bytes } else { 0 };
+    tag_rounded(resource, pool, place, bytes, round);
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -225,7 +232,16 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
 fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+    tag_rounded(object, pool, place, bytes, 0);
+}
+
+fn tag_rounded(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64, round: u64) {
+    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes, round }));
+    if round > 0 {
+        ROUNDED[0].fetch_add(1, Ordering::Relaxed);
+        ROUNDED[1].fetch_add(round, Ordering::Relaxed);
+        ROUNDED_BY[pool as usize].fetch_add(round, Ordering::Relaxed);
+    }
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
@@ -251,6 +267,8 @@ struct Tag {
     pool: Pool,
     place: Place,
     bytes: u64,
+    /// [`ROUNDED`]'s bytes for it.
+    round: u64,
 }
 
 #[repr(C)]
@@ -294,6 +312,11 @@ impl Tag {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            if tag.round > 0 {
+                ROUNDED[0].fetch_sub(1, Ordering::Relaxed);
+                ROUNDED[1].fetch_sub(tag.round, Ordering::Relaxed);
+                ROUNDED_BY[tag.pool as usize].fetch_sub(tag.round, Ordering::Relaxed);
+            }
         }
         left
     }
@@ -416,7 +439,9 @@ pub(crate) fn second() {
 /// shared with the card (in use: what the system moved off a full card),
 /// the layer's account on the card and its five largest pools there. A use
 /// that climbs at the title's frame reset and does not come back down is
-/// memory the former pool's host copies still hold.
+/// memory the former pool's host copies still hold. With packed uploaded
+/// copies (`crate::uppack`) their counts end it. A second line follows: how
+/// full each heap of the streamed textures' pools is (`crate::texheap::fill`).
 fn card_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     let Some([own, shared]) = groups else {
         return;
@@ -430,16 +455,33 @@ fn card_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         .map(|&(p, b)| format!("{} {}", p.name(), mb(b)))
         .collect::<Vec<_>>()
         .join(", ");
+    let mut by: Vec<(Pool, u64)> =
+        POOLS.iter().map(|&p| (p, ROUNDED_BY[p as usize].load(Ordering::Relaxed))).filter(|&(_, b)| b >= 1 << 20).collect();
+    by.sort_by_key(|&(_, b)| std::cmp::Reverse(b));
+    let rounded = by.iter().take(4).map(|&(p, b)| format!("{} {}", p.name(), mb(b))).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "card memory{}: the card's own {} MB in use of a budget of {} MB; the PC's shared with the card {} MB in use; \
-         the layer's account on the card {} MB, largest: {pools}{}",
+         the layer's account on the card {} MB, largest: {pools}; committed of 64 KiB or more {}, rounded to 256 KiB \
+         steps about {} MB more ({rounded}); free in the layer's heaps {} MB (of it streamed textures' {}){}{}",
         if passed { ", as its use passes the budget" } else { "" },
         mb(own[1]),
         mb(own[0]),
         mb(shared[1]),
         mb(a.total(Place::Card)),
+        ROUNDED[0].load(Ordering::Relaxed),
+        mb(ROUNDED[1].load(Ordering::Relaxed)),
+        mb(a.free[Place::Card as usize]),
+        mb(a.streamed_free),
         crate::poolheap::earlier_alive().map_or(String::new(), |s| format!("; {s}")),
+        crate::uppack::counts().map_or(String::new(), |[n, live, backing, fallbacks]| format!(
+            "; uploaded copies packed {n}, {} MB in {} MB of heaps, {fallbacks} committed instead",
+            mb(live),
+            mb(backing)
+        )),
     );
+    if let Some(fill) = crate::texheap::fill() {
+        tracing::info!("card memory, streamed textures' heaps: {}", crate::texheap::fill_line(&fill));
+    }
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under

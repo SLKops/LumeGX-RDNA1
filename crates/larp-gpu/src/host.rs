@@ -1974,6 +1974,23 @@ fn create() -> windows::core::Result<Host> {
         let ids = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| (d.VendorId, d.DeviceId));
         let is_amd = ids.is_some_and(|(vendor, _)| vendor == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
+        // Native 16-bit shader operations (`D3D12_OPTIONS4`, its third field).
+        let native_half = {
+            let mut options = [0i32; 3];
+            device
+                .CheckFeatureSupport(D3D12_FEATURE(23), options.as_mut_ptr().cast(), size_of_val(&options) as u32)
+                .is_ok()
+                && options[2] != 0
+        };
+        larp_shader::emit::set_host_native_half(native_half);
+        tracing::info!(native_half, "host: native 16-bit shader operations");
+        let (half_math, nearest, toward_zero) = crate::half_check::run(&device, &queue);
+        if native_half && !half_math {
+            // the card's half math flushes or rounds otherwise than the console: f32 math then
+            larp_shader::emit::set_host_native_half(false);
+        }
+        larp_shader::emit::set_host_half_convert(nearest, toward_zero);
+        tracing::info!(half_math, ?nearest, ?toward_zero, "host: the card's half math and conversions against the console's bits");
         // The RX 6000 workarounds (AMD RDNA 2 under Windows): by the card's generation, its PCI
         // device id (`crate::amdgen`), where the table knows it; else by what the driver lacks:
         // byte offset views (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, see
@@ -2283,6 +2300,10 @@ pub(crate) struct HostList {
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
+    /// Depth textures whose twins hold what the textures do at this point
+    /// of the list (`LARP_TWIN_KEEP`, [`TwinKept`]); `has_twin_kept`: any.
+    twin_kept: Mutex<Vec<TwinKept>>,
+    has_twin_kept: std::sync::atomic::AtomicBool,
     /// The pass that draws a depth plane's twin into the plane was
     /// recorded and left the list with its own heap, graphics root
     /// signature, pipeline, target, viewport, scissor and topology
@@ -2445,6 +2466,53 @@ impl Named {
     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
         Named { _copy: copy.clone(), last: 0, seen: 0, write: false }
     }
+}
+
+/// A depth texture whose twins hold what it does at this point of a list's
+/// recording (`LARP_TWIN_KEEP`): a copy between the two found them so in
+/// the list, and nothing the list recorded since wrote the texture.
+/// Shaders write a twin only between the title's barriers into unordered
+/// access and out of it, so a copy into the twin at the next barrier in
+/// is not needed, nor a copy back of a twin the commands between those
+/// barriers did not write.
+struct TwinKept {
+    /// The depth texture's host copy and its twins, by pointer.
+    depth: usize,
+    twin: usize,
+    /// The twins that hold what the texture does: [`TWIN_COLOUR`] (the
+    /// colour twin: of a stencil plane, or of the one plane) and
+    /// [`TWIN_PLANE`] (of the depth plane of a texture with a stencil plane).
+    held: u8,
+    /// Since then: the twins the commands' unordered views of the texture
+    /// name, and the uses of the texture as unordered access in all and
+    /// of those, told by the view ([`HostList::twin_wrote`]); a use that
+    /// was not told counts as writing both.
+    wrote: u8,
+    uses: u32,
+    told: u32,
+}
+
+impl TwinKept {
+    /// The twins the commands may have written since the twins were held.
+    fn written(&self) -> u8 {
+        if self.uses != self.told { TWIN_COLOUR | TWIN_PLANE } else { self.wrote }
+    }
+}
+
+const TWIN_COLOUR: u8 = 1;
+const TWIN_PLANE: u8 = 2;
+
+#[cfg(test)]
+#[test]
+fn twin_kept_written() {
+    let mut k = TwinKept { depth: 1, twin: 2, held: TWIN_COLOUR | TWIN_PLANE, wrote: 0, uses: 0, told: 0 };
+    assert_eq!(k.written(), 0);
+    // A use told by its view: the twin it names.
+    (k.uses, k.told, k.wrote) = (1, 1, TWIN_COLOUR);
+    assert_eq!(k.written(), TWIN_COLOUR);
+    // A use no view told of: both.
+    k.uses = 2;
+    assert_eq!(k.written(), TWIN_COLOUR | TWIN_PLANE);
 }
 
 /// The host states in which a texture is written (target, unordered
@@ -2919,7 +2987,7 @@ pub fn dred_after_crash() {
 /// Indirect mesh dispatches since the last frame line: the largest group
 /// count a record asked for, and the groups asked in all (from the lists'
 /// budget buffers, a run late).
-static MESH_GROUPS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static MESH_GROUPS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// The indirect budget the lists spent since the last frame line (a run
 /// late, as [`MESH_GROUPS`]): the most one list's run spent, and the runs
@@ -2929,6 +2997,7 @@ static BUDGET_SPENT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::ato
 /// What the clamp noted about the records it bounded (budget words 5 and
 /// 6, taken as [`MESH_GROUPS`] is): those whose counts it changed, and
 /// all.
+#[cfg(feature = "diagnostics")]
 static CLAMP_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Whether each list of a submission runs and is timed on its own, slow
@@ -3763,7 +3832,6 @@ struct Deferred {
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
-    mesh_counters: crate::indirect::cursors::Slots,
     /// The bytes of the indirect scratch buffer the clamps of this
     /// recording wrote, from its start ([`HostList::indirect_slot`]).
     indirect_used: u64,
@@ -3821,7 +3889,6 @@ impl Deferred {
             readbacks,
             readback_backs,
             budget_zeroed,
-            mesh_counters,
             indirect_used,
             open_uses,
             at_close,
@@ -3849,7 +3916,6 @@ impl Deferred {
         readbacks.reuse();
         readback_backs.reuse();
         *budget_zeroed = false;
-        mesh_counters.arm(false);
         *indirect_used = 0;
         open_uses.reuse();
         at_close.reuse();
@@ -6660,6 +6726,8 @@ impl Host {
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
+                twin_kept: Mutex::default(),
+                has_twin_kept: std::sync::atomic::AtomicBool::new(false),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 heaps_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
@@ -10673,6 +10741,7 @@ impl HostList {
         self.has_barrier.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.twin_forget(None);
         self.pass_state.store(false, Ordering::Relaxed);
         self.heaps_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -10716,6 +10785,13 @@ impl HostList {
     /// first ([`Named::last`]).
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
+        const DEPTH_STENCIL_FLAG: u32 = 0x2;
+        if wanted & WRITE_STATES != 0
+            && self.has_twin_kept.load(Ordering::Relaxed)
+            && copy.flags() & DEPTH_STENCIL_FLAG != 0
+        {
+            self.twin_use(copy, wanted);
+        }
         let legal = legal_for(copy.flags(), wanted);
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
@@ -10936,9 +11012,143 @@ impl HostList {
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
     ) {
+        if self.twin_kept_in(depth, twin, sub) {
+            crate::resource::TWINS_KEPT[0].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if self.twin_copy(depth, twin, sub, true) {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, 1);
+        }
+    }
+
+    /// `LARP_TWIN_KEEP`, at a barrier of the title's into unordered access
+    /// (`twin_in`): whether the colour twin already holds what `depth`
+    /// does, so its copy is not needed. Either way the colour twin holds
+    /// it from here; the depth plane's twin still does if it did and no
+    /// command wrote it.
+    fn twin_kept_in(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        twin: &std::sync::Arc<crate::resource::Twin>,
+        sub: [u32; 6],
+    ) -> bool {
+        if !crate::resource::twin_keep() {
+            return false;
+        }
+        if sub != crate::barriers::WHOLE {
+            self.twin_forget(Some(depth));
+            return false;
+        }
+        let (key, twin_key) = (std::sync::Arc::as_ptr(depth) as usize, std::sync::Arc::as_ptr(twin) as usize);
+        let mut kept = self.twin_kept.lock().unwrap_or_else(|e| e.into_inner());
+        let at = kept.iter().position(|k| k.depth == key);
+        let skip = at.is_some_and(|at| {
+            let k = &kept[at];
+            k.twin == twin_key && k.held & TWIN_COLOUR != 0 && k.written() & TWIN_COLOUR == 0
+        });
+        let plane = at
+            .map(|at| &kept[at])
+            .filter(|k| k.twin == twin_key)
+            .map_or(0, |k| k.held & !k.written() & TWIN_PLANE);
+        let entry = TwinKept { depth: key, twin: twin_key, held: TWIN_COLOUR | plane, wrote: 0, uses: 0, told: 0 };
+        match at {
+            Some(at) => kept[at] = entry,
+            None => kept.push(entry),
+        }
+        self.has_twin_kept.store(true, Ordering::Relaxed);
+        drop(kept);
+        // (A draw after this notes its depth target again: `uses` then
+        // sees what it does to the texture.)
+        self.uses_changed.fetch_add(1, Ordering::Relaxed);
+        skip
+    }
+
+    /// `LARP_TWIN_KEEP`, at a barrier of the title's out of unordered
+    /// access (`twin_out`): which copies back are not needed (the colour
+    /// twin's, the depth plane's pass): the twin held what the texture
+    /// does and no command since named it in an unordered view. Either way
+    /// both twins hold what the texture does from here.
+    fn twin_kept_out(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        twin: &std::sync::Arc<crate::resource::Twin>,
+        sub: [u32; 6],
+    ) -> u8 {
+        if !crate::resource::twin_keep() {
+            return 0;
+        }
+        if sub != crate::barriers::WHOLE {
+            self.twin_forget(Some(depth));
+            return 0;
+        }
+        let (key, twin_key) = (std::sync::Arc::as_ptr(depth) as usize, std::sync::Arc::as_ptr(twin) as usize);
+        let both = TWIN_COLOUR | if twin.plane.is_some() { TWIN_PLANE } else { 0 };
+        let mut kept = self.twin_kept.lock().unwrap_or_else(|e| e.into_inner());
+        let at = kept.iter().position(|k| k.depth == key);
+        let skip = at
+            .map(|at| &kept[at])
+            .filter(|k| k.twin == twin_key)
+            .map_or(0, |k| k.held & !k.written() & both);
+        let entry = TwinKept { depth: key, twin: twin_key, held: both, wrote: 0, uses: 0, told: 0 };
+        match at {
+            Some(at) => kept[at] = entry,
+            None => kept.push(entry),
+        }
+        self.has_twin_kept.store(true, Ordering::Relaxed);
+        drop(kept);
+        self.uses_changed.fetch_add(1, Ordering::Relaxed);
+        skip
+    }
+
+    /// A command uses depth texture `copy` in host state `wanted`, which
+    /// writes it: unordered access is its twins' (counted, told by the
+    /// view in [`HostList::twin_wrote`]); any other write leaves the twins
+    /// behind the texture.
+    fn twin_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+        const UNORDERED_ACCESS: u32 = 0x8;
+        if wanted != UNORDERED_ACCESS {
+            self.twin_forget(Some(copy));
+            return;
+        }
+        let key = std::sync::Arc::as_ptr(copy) as usize;
+        let mut kept = self.twin_kept.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = kept.iter_mut().find(|k| k.depth == key) {
+            k.uses += 1;
+        }
+    }
+
+    /// A command's unordered view of depth texture `copy` names its twins
+    /// `planes` ([`crate::resource::twin_view_planes`]), told after the use
+    /// ([`HostList::uses`]).
+    pub(crate) fn twin_wrote(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, planes: u8) {
+        if !self.has_twin_kept.load(Ordering::Relaxed) {
+            return;
+        }
+        let key = std::sync::Arc::as_ptr(copy) as usize;
+        let mut kept = self.twin_kept.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = kept.iter_mut().find(|k| k.depth == key) {
+            k.wrote |= planes;
+            k.told += 1;
+        }
+    }
+
+    /// The twins of depth texture `copy` (of every one, with `None`) are
+    /// no longer known to hold what it does: written, discarded or aliased.
+    pub(crate) fn twin_forget(&self, copy: Option<&std::sync::Arc<crate::resource::HostTexture>>) {
+        if !self.has_twin_kept.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut kept = self.twin_kept.lock().unwrap_or_else(|e| e.into_inner());
+        match copy {
+            Some(copy) => {
+                let key = std::sync::Arc::as_ptr(copy) as usize;
+                kept.retain(|k| k.depth != key);
+            }
+            None => kept.clear(),
+        }
+        if kept.is_empty() {
+            self.has_twin_kept.store(false, Ordering::Relaxed);
         }
     }
 
@@ -10958,12 +11168,34 @@ impl HostList {
     ) {
         const UNORDERED_ACCESS: u32 = 0x8;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
-        if !self.twin_copy(depth, twin, sub, false) {
+        let kept = self.twin_kept_out(depth, twin, sub);
+        let plane_kept = twin.plane.is_some() && kept & TWIN_PLANE != 0;
+        if plane_kept {
+            crate::resource::TWINS_KEPT[1].fetch_add(1, Ordering::Relaxed);
+        }
+        if kept & TWIN_COLOUR != 0 {
+            crate::resource::TWINS_KEPT[0].fetch_add(1, Ordering::Relaxed);
+            if twin.plane.is_none() || plane_kept {
+                return;
+            }
+            // The depth plane's pass alone.
+            self.holds_twin(twin);
+            {
+                let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+                named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+            }
+            crate::cardzones::own(self, "layer: depth textures and their twins");
+        } else {
+            if !self.twin_copy(depth, twin, sub, false) {
+                return;
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
+        }
+        let Some(plane) = &twin.plane else { return };
+        if plane_kept {
             return;
         }
-        #[cfg(feature = "diagnostics")]
-        crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
-        let Some(plane) = &twin.plane else { return };
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
@@ -11688,8 +11920,6 @@ impl HostList {
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
-            let local = card.is_some() && crate::indirect::cursors::enabled();
-            deferred.mesh_counters.arm(local);
             let at = *data;
             // SAFETY: the list's own mapped words, written before it runs.
             // The words after the budget hold what the clamp noted about the
@@ -11708,6 +11938,7 @@ impl HostList {
                 if spent >= 1 << 27 {
                     BUDGET_SPENT[1].fetch_add(1, Ordering::Relaxed);
                 }
+                #[cfg(feature = "diagnostics")]
                 for (k, note) in CLAMP_NOTES.iter().enumerate() {
                     note.fetch_add(u64::from(words.add(5 + k).read_volatile()), Ordering::Relaxed);
                 }
@@ -11723,13 +11954,15 @@ impl HostList {
                 // Word 10: batched mesh records the ring had no room for
                 // (`crate::indirect::mesh_records_batch_args`).
                 MESH_GROUPS[2].fetch_add(u64::from(words.add(10).read_volatile()), Ordering::Relaxed);
-                for k in 0..11 {
+                // Word 11: the most bytes one batch took in the records buffer.
+                MESH_GROUPS[3].fetch_max(u64::from(words.add(11).read_volatile()), Ordering::Relaxed);
+                for k in 0..12 {
                     words.add(k).write_volatile(0);
                 }
             })));
             drop(deferred);
             if let Some(card) = card {
-                self.zero_card_budget(card, local);
+                self.zero_card_budget(card);
             }
         }
         // SAFETY: a live buffer.
@@ -11750,18 +11983,16 @@ impl HostList {
     /// Records, before the list's first clamp, the zeroing of the card's
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
-    fn zero_card_budget(&self, card: &ID3D12Resource, local: bool) {
+    fn zero_card_budget(&self, card: &ID3D12Resource) {
         let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
             return;
         };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
-        use crate::indirect::cursors::{NOTES, WORDS};
-        let count = if local { WORDS } else { NOTES };
-        let mut zeros = [D3D12_WRITEBUFFERIMMEDIATE_PARAMETER::default(); WORDS];
-        for (i, word) in zeros[..count].iter_mut().enumerate() {
-            word.Dest = at + i as u64 * 4;
-        }
+        let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+            Dest: at + offset,
+            Value: 0,
+        });
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
@@ -11770,19 +12001,13 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list2.WriteBufferImmediate(count as u32, zeros.as_ptr(), None);
+            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             )]);
         }
-    }
-
-    /// Bytes from the start of the GPU budget. Never return a counter on
-    /// the mapped fallback or when this recording only zeroed its notes.
-    pub(crate) fn next_mesh_counter(&self) -> Option<u64> {
-        self.deferred().mesh_counters.take()
     }
 
     /// Before the list closes, if this recording charged the card's copy
@@ -11806,7 +12031,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             // The budget spent too, for the frame line (`BUDGET_SPENT`).
-            self.list.CopyBufferRegion(mapped, 0, card, 0, 44);
+            self.list.CopyBufferRegion(mapped, 0, card, 0, 48);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -13416,6 +13641,13 @@ impl Meter {
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         let batch_dropped = MESH_GROUPS[2].swap(0, Ordering::Relaxed);
+        let batch_most = MESH_GROUPS[3].swap(0, Ordering::Relaxed);
+        if batch_most > 0 && crate::cardzones::times() {
+            tracing::info!(
+                most_mb = batch_most as f64 / (1 << 20) as f64,
+                "mesh records: the most one batch took of the records buffer since the last report"
+            );
+        }
         if batch_dropped > 0 {
             tracing::warn!(
                 batch_dropped,
@@ -13434,6 +13666,7 @@ impl Meter {
             crate::indirect::most_record_groups(),
             spent as f64 * 100.0 / f64::from(1u32 << 27),
         );
+        #[cfg(feature = "diagnostics")]
         {
             let n = CLAMP_NOTES.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
             tracing::debug!(
@@ -13561,6 +13794,9 @@ impl Meter {
             [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
         // Depth planes drawn from their twins.
         let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
+        // Of those, left out (`LARP_TWIN_KEEP`).
+        let [copies_kept, planes_kept] =
+            [0, 1].map(|i| crate::resource::TWINS_KEPT[i].swap(0, Ordering::Relaxed) as f64 / frames);
         // Copies in the card's memory (`crate::shadow::cards`).
         let card = crate::shadow::card_stats();
         #[cfg(feature = "diagnostics")]
@@ -13682,24 +13918,26 @@ impl Meter {
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions; \
-                 fps window {count} frames in {duration_ms:.3} ms",
+                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions{kept}",
                 making = crate::pipeline::making(),
+                kept = if crate::resource::twin_keep() {
+                    format!(
+                        "; depth twins per frame (LARP_TWIN_KEEP): copies {:.1} made, {copies_kept:.1} left out; depth \
+                         plane passes {planes:.1} made, {planes_kept:.1} left out",
+                        twin_to_depth + twin_to_colour
+                    )
+                } else {
+                    String::new()
+                },
             );
             crate::cardzones::report();
             crate::shadow::memory_line();
             crate::threadpol::window(count);
             crate::bindhead::window();
             crate::recordshortcuts::window();
-            crate::draw::group::window();
             crate::antilag::window();
             crate::texturesubmit::window(window_frames);
             crate::storageworkers::window();
-            crate::indirect::pack::window();
-            crate::indirect::cursors::window();
-            crate::indirect::scalar::window();
-            crate::draw::capture_roots::window();
-            crate::draw::heap_batch_window();
             crate::timeline::window();
             let callbacks = ON_EVERY_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
             for report in callbacks {

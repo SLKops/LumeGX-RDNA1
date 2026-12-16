@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod half_check;
 mod submitgap;
 mod texturesubmit;
 mod bindhead;
@@ -43,6 +44,7 @@ pub mod cardmem;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
+mod uppack;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -84,6 +86,7 @@ pub mod descriptor;
 pub mod device;
 mod draw;
 mod perf_flags;
+pub use perf_flags::opt_fence_wait;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -122,6 +125,7 @@ mod shader_manifest;
 pub mod shader_replace;
 pub mod sharpen;
 mod ambient;
+mod screenprobes;
 mod exposure;
 mod postsweep;
 mod census;

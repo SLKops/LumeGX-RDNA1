@@ -183,3 +183,14 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
         *bytes += s.BlockBytes;
     }
 }
+
+// How full each heap of the three pools is (`inside.cpp`): a pass over every heap and its pieces,
+// for a line said now and then.
+struct LarpPoolFill {
+    UINT64 heaps, bytes, free, empty, quarter, half, fuller, low_bytes, low_free, hole, made;
+};
+extern "C" void larp_d3d12ma_pool_fill(D3D12MA::Pool* pool, LarpPoolFill* out);
+
+extern "C" void larp_d3d12ma_fill(Heaps* heaps, LarpPoolFill out[3]) {
+    for (int i = 0; i < 3; ++i) larp_d3d12ma_pool_fill(heaps->pools[i], &out[i]);
+}

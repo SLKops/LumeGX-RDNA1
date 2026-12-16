@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+mod joins;
 pub mod opt;
 mod pairs;
 
@@ -90,6 +91,8 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    /// A native 16-bit float (with native low precision).
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -169,6 +172,7 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
     Bitcast = 11,
 }
 
@@ -359,6 +363,9 @@ impl Module {
     pub fn ptr_in(&mut self, to: Ty, space: u32) -> Ty {
         self.ty(TypeDef::Ptr(to, space))
     }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
+    }
     pub fn array(&mut self, n: u32, of: Ty) -> Ty {
         self.ty(TypeDef::Array(n, of))
     }
@@ -416,6 +423,17 @@ impl Module {
             })
             .collect();
         self.constant(ty, Const::Aggregate(ids))
+    }
+
+    /// The value of a 32-bit float constant; `None` for anything else.
+    pub fn f32_value(&self, v: V) -> Option<f32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(x) => Some(f32::from_bits(x as u32)),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// The value of an integer constant; `None` for anything else.
@@ -1062,6 +1080,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
@@ -1093,7 +1112,12 @@ impl Module {
         w.record_bytes(
             3,
             &[],
-            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
+            if self.type_ids.contains_key(&TypeDef::Half) {
+                // native low precision: 16-bit values aligned as 16 bits
+                b"e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64".as_slice()
+            } else {
+                b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64".as_slice()
+            },
         );
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
         for g in &self.globals {
@@ -1651,6 +1675,78 @@ mod writer_tests {
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
     }
+}
+
+#[cfg(test)]
+impl Module {
+    /// The instructions of the blocks reached from the entry, one per line,
+    /// with results numbered in order and constants and functions written
+    /// out: two modules that compute the same thing the same way list the
+    /// same, whatever constants or dead code each made on the way.
+    pub(crate) fn listing(&self) -> String {
+        use std::fmt::Write;
+        let reached = self.reached();
+        let mut num = FxHashMap::default();
+        let mut out = String::new();
+        for (b, block) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            let _ = writeln!(out, "block {b}:");
+            for &i in block.phis.iter().chain(&block.body) {
+                let n = num.len();
+                num.insert(i, n);
+                let op = self.rename(&format!("{:?}", self.insts[i as usize].op), &num);
+                let _ = writeln!(out, "  %{n} = {op}");
+            }
+            let _ = writeln!(out, "  {}", self.rename(&format!("{:?}", block.term), &num));
+        }
+        out
+    }
+
+    /// Constant `id` written out, an aggregate's elements included.
+    fn const_text(&self, id: u32) -> String {
+        match &self.consts[id as usize].1 {
+            Const::Aggregate(all) => {
+                let all: Vec<String> = all.iter().map(|&e| self.const_text(e)).collect();
+                format!("{{{}}}", all.join(", "))
+            }
+            k => format!("{k:?}"),
+        }
+    }
+
+    /// `text` (an operation's `Debug`) with its values named as [`Self::listing`] names them.
+    fn rename(&self, text: &str, num: &FxHashMap<u32, usize>) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some((at, key)) = ["Inst(", "Const(", "Func(", "Global("]
+            .iter()
+            .filter_map(|&k| rest.find(k).map(|at| (at, k)))
+            .min()
+        {
+            let end = at + key.len() + rest[at + key.len()..].find(')').expect("a closing parenthesis");
+            out.push_str(&rest[..at]);
+            let id: u32 = rest[at + key.len()..end].parse().expect("an index");
+            match key {
+                "Inst(" => match num.get(&id) {
+                    Some(n) => write_into(&mut out, format_args!("%{n}")),
+                    None => write_into(&mut out, format_args!("%later{id}")),
+                },
+                "Const(" => out.push_str(&self.const_text(id)),
+                "Func(" => out.push_str(&self.funcs[id as usize].name),
+                _ => out.push_str(&self.globals[id as usize].name),
+            }
+            rest = &rest[end + 1..];
+        }
+        out.push_str(rest);
+        out
+    }
+}
+
+#[cfg(test)]
+fn write_into(out: &mut String, args: std::fmt::Arguments) {
+    use std::fmt::Write;
+    let _ = out.write_fmt(args);
 }
 
 #[cfg(test)]

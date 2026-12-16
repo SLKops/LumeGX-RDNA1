@@ -25,12 +25,6 @@ use crate::object::This;
 use crate::pipeline::host::{HostPipeline, MeshRecords};
 use crate::tablefill::Described;
 
-mod heap_ranges;
-
-mod cpu;
-pub(crate) mod capture_roots;
-pub(crate) mod group;
-
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -354,12 +348,6 @@ fn the_bind_head_filter_keeps_what_the_set_keeps_and_resets_with_the_list() {
     let list = crate::host::host().unwrap().new_list().unwrap();
     let heaps = [crate::descriptor::test_view_heap(), crate::descriptor::test_view_heap()];
     let objects = [heaps[0].host().unwrap().strides_buffer().unwrap(), heaps[1].host().unwrap().strides_buffer().unwrap()];
-    list.keep_pair(objects[0], objects[0]);
-    list.keep_pair(objects[0], objects[1]);
-    list.keep_pair(objects[1], objects[0]);
-    for object in objects {
-        assert!(list.kept_for_test(object));
-    }
     for _ in 0..3 {
         // The same object again is skipped by the filter; both are kept.
         for object in objects {
@@ -380,13 +368,6 @@ fn the_bind_head_filter_keeps_what_the_set_keeps_and_resets_with_the_list() {
     }
     assert!(list.pipelines_for_test().is_empty());
     // After the reset the filter is empty: the objects are kept and the names noted again.
-    list.keep_pair(objects[1], objects[0]);
-    for object in objects {
-        assert!(list.kept_for_test(object));
-    }
-    crate::bindhead::set_fast_for_test(false);
-    list.keep_pair(objects[0], objects[1]);
-    crate::bindhead::set_fast_for_test(true);
     for object in objects {
         list.keep(object);
         assert!(list.kept_for_test(object));
@@ -408,6 +389,9 @@ struct DeferredMesh {
     /// The records' root parameter of the compute pass and of the draw.
     records_cs: u32,
     records_vs: Option<u32>,
+    /// The place parameter of the compute pass and of the draw (`SLOT_MESH_PLACE`).
+    place_cs: Option<u32>,
+    place_vs: Option<u32>,
     /// The group base's parameter and dword (`group_base`).
     base: Option<(u32, u32)>,
     src: (ID3D12Resource, u64),
@@ -417,48 +401,17 @@ struct DeferredMesh {
     per_part: u32,
     corners: u32,
     rb: u32,
+    /// The stencil reference it was gathered under.
+    stencil: Option<u32>,
     /// With device-removed data on: its pipeline's name, noted before each of its commands in
     /// the batch ([`note_batched`]).
     note: Option<String>,
 }
 
-/// Only adjacent, independent arguments sharing both SRVs can use one clamp.
-/// The compute and draw replays still consume one 48-byte record per item.
-fn pack_run(
-    list: &HostList,
-    items: &[DeferredMesh],
-    ring: (u64, u64),
-    out: &mut Vec<Option<(ID3D12Resource, u64)>>,
-) -> Option<usize> {
-    use crate::indirect::{BATCH_RECORD_BYTES, pack};
-    let src = &items.first()?.src.0;
-    let count = items[0].count.as_ref().map(|(b, _)| b);
-    let mut words = [[0; 4]; pack::MAX];
-    let mut n = 0;
-    for it in items.iter().take(pack::MAX) {
-        if it.note.is_some()
-            || it.src.0.as_raw() != src.as_raw()
-            || it.count.as_ref().map(|(b, _)| b.as_raw()) != count.map(|b| b.as_raw())
-        {
-            break;
-        }
-        let Some(encoded) = pack::encode(
-            it.src.1,
-            it.count.as_ref().map(|(_, at)| *at),
-            it.stride,
-            (it.per_part, it.corners, it.rb),
-        ) else {
-            break;
-        };
-        words[n] = encoded;
-        n += 1;
-    }
-    if n < 2 {
-        return None;
-    }
-    let (dst, at) = pack::dispatch(list, src, count, &words[..n], ring)?;
-    out.extend((0..n).map(|i| Some((dst.clone(), at + i as u64 * BATCH_RECORD_BYTES))));
-    Some(n)
+/// Keep a batch going across stencil reference changes (`LARP_MESH_BATCH_STENCIL=0` turns it off).
+fn batch_stencil() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_MESH_BATCH_STENCIL").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// Notes `phase` of a batched mesh execution `it` before its command (with device-removed data
@@ -518,6 +471,15 @@ fn batched_detail(it: &DeferredMesh, phase: &str) -> String {
 }
 
 /// The records' root parameter of a pipeline's stages, if one reads them.
+fn place_param(p: &HostPipeline) -> Option<u32> {
+    p.stages
+        .iter()
+        .flat_map(|s| s.root_uavs.iter())
+        .find(|&&(slot, _)| slot == larp_shader::emit::SLOT_MESH_PLACE)
+        .map(|&(_, param)| param)
+}
+
+/// The records' root parameter of a pipeline's stages (`SLOT_MESH_RECORDS`).
 fn records_param(p: &HostPipeline) -> Option<u32> {
     p.stages
         .iter()
@@ -526,36 +488,82 @@ fn records_param(p: &HostPipeline) -> Option<u32> {
         .map(|&(_, param)| param)
 }
 
+/// Whether a batch's replay leaves out what the item before it set the same
+/// (`LARP_MESH_SKIP_BINDS`, on unless `0`): root arguments and the pipeline. In a street some
+/// three in four of an item's arguments were the ones of the item before.
+fn skip_binds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_MESH_SKIP_BINDS").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Whether a mesh execution gathered for a batch leaves its pipelines to the batch's replay
+/// (`LARP_MESH_DEFER_PIPELINE`, on unless `0`): the gathering bind set both, and the replay
+/// set both again.
+fn defer_pipeline() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_MESH_DEFER_PIPELINE").is_ok_and(|v| v.trim() == "0"))
+}
+
+thread_local! {
+    /// The bind under way is of an execution gathered for a batch ([`defer_pipeline`]).
+    static GATHERING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What the item before left on the list for a replay of the same bind point under the same
+/// root signature: its arguments, its records' parameter (not known again after an execution
+/// whose signature sets it) and its group base (parameter, dword: written 0 after its constants).
+type Before<'a> = (&'a [Had], Option<u32>, Option<(u32, u32)>);
+
+/// [`Before`] of `p`, the item replayed before on this bind point.
+fn before(p: &DeferredMesh, compute: bool) -> Before<'_> {
+    if compute { (&p.compute_args, Some(p.records_cs), p.base) } else { (&p.graphics_args, p.records_vs, None) }
+}
+
+/// Whether argument `a` of parameter `param` is what the item before left there.
+fn unchanged_arg(a: &Had, param: u32, (old, records, base): Before<'_>) -> bool {
+    if Some(param) == records || a.kind == 0 {
+        return false;
+    }
+    let Some(b) = old.get(param as usize) else { return false };
+    same_arg(a, b, base.filter(|&(p, _)| p == param).map(|(_, d)| d))
+}
+
+#[test]
+fn a_replay_leaves_out_only_what_the_item_before_left() {
+    let view = |value| Had { kind: Arg::Srv as u8, value, words: Vec::new() };
+    let constants = |words: &[u32]| Had { kind: Arg::Constants as u8, value: 0, words: words.to_vec() };
+    let old = [view(50), constants(&[11, 12, 13]), Had::default()];
+    // The same view stands; another, an unknown one, one past the old arguments do not.
+    assert!(unchanged_arg(&view(50), 0, (&old, Some(3), None)));
+    assert!(!unchanged_arg(&view(51), 0, (&old, Some(3), None)));
+    assert!(!unchanged_arg(&Had::default(), 2, (&old, Some(3), None)));
+    assert!(!unchanged_arg(&view(50), 2, (&old, Some(3), None)));
+    assert!(!unchanged_arg(&view(50), 7, (&old, Some(3), None)));
+    // The records' parameter is never taken as standing.
+    assert!(!unchanged_arg(&view(50), 0, (&old, Some(0), None)));
+    // Constants stand whole, or as the group base left them: its dword 0.
+    assert!(unchanged_arg(&constants(&[11, 12, 13]), 1, (&old, None, None)));
+    assert!(!unchanged_arg(&constants(&[11, 12, 13]), 1, (&old, None, Some((1, 1)))));
+    assert!(unchanged_arg(&constants(&[11, 0, 13]), 1, (&old, None, Some((1, 1)))));
+    assert!(!unchanged_arg(&constants(&[11, 0, 14]), 1, (&old, None, Some((1, 1)))));
+    assert!(unchanged_arg(&constants(&[11, 12, 13]), 1, (&old, None, Some((2, 1)))));
+    assert!(!unchanged_arg(&constants(&[11, 12]), 1, (&old, None, None)));
+}
+
 /// Sets the root arguments `args` (by parameter) on the bind point
-/// (`compute`) of `l`, but `skip`'s. Count redundant writes omitted.
+/// (`compute`) of `l`, but `skip`'s, and but those `prior` left the same.
 ///
 /// # Safety
-/// An open list with the root signature the arguments were sent under set.
-/// Any prior item must be the last one emitted on this pass with the same
-/// signature and heaps. The indirect command itself replaces its records UAV.
-unsafe fn replay_args(
-    l: &ID3D12GraphicsCommandList,
-    compute: bool,
-    args: &[Had],
-    skip: Option<u32>,
-    prior: Option<&DeferredMesh>,
-) -> usize {
+/// An open list with the root signature the arguments were sent under set; `prior`, the item
+/// replayed just before on this bind point under that same root signature.
+unsafe fn replay_args(l: &ID3D12GraphicsCommandList, compute: bool, args: &[Had], skip: Option<u32>, prior: Option<Before<'_>>) {
     let steps = crate::meshsteps::on();
-    let mut saved = 0;
-    let previous = prior.map(|p| if compute {
-        (&p.compute_args, Some(p.records_cs), p.base)
-    } else {
-        (&p.graphics_args, p.records_vs, None)
-    });
     for (param, h) in args.iter().enumerate() {
         let param = param as u32;
         if h.kind == 0 || Some(param) == skip {
             continue;
         }
-        if let Some((old, indirect, base)) = previous
-            && unchanged_arg(h, param, old, indirect, base)
-        {
-            saved += 1;
+        if prior.is_some_and(|old| unchanged_arg(h, param, old)) {
             continue;
         }
         // SAFETY: the caller's.
@@ -586,7 +594,6 @@ unsafe fn replay_args(
             crate::meshsteps::lap(replay_step(compute, h.kind));
         }
     }
-    saved
 }
 
 /// The `LARP_MESH_STEPS` step of a replayed argument of `kind` ([`Arg`]).
@@ -602,16 +609,8 @@ fn replay_step(compute: bool, kind: u8) -> crate::meshsteps::Step {
     [[G_RA_SRV, G_RA_CBV, G_RA_UAV, G_RA_TABLE, G_RA_CONST], [C_RA_SRV, C_RA_CBV, C_RA_UAV, C_RA_TABLE, C_RA_CONST]][usize::from(compute)][k]
 }
 
-/// Compare only the state that survived the previous ExecuteIndirect. A group
-/// base is written after the captured constants, even when their replay was skipped.
-fn unchanged_arg(a: &Had, param: u32, old: &[Had], indirect: Option<u32>, base: Option<(u32, u32)>) -> bool {
-    if Some(param) == indirect || a.kind == 0 {
-        return false;
-    }
-    let Some(b) = old.get(param as usize) else { return false };
-    same_arg(a, b, base.filter(|&(p, _)| p == param).map(|(_, d)| d))
-}
-
+/// Whether root argument `a` is the call `b` was, with the dword `zeroed` of `b`'s constants
+/// as the group base left it.
 fn same_arg(a: &Had, b: &Had, zeroed: Option<u32>) -> bool {
     if a.kind != b.kind {
         return false;
@@ -622,11 +621,10 @@ fn same_arg(a: &Had, b: &Had, zeroed: Option<u32>) -> bool {
     if a.words.len() != b.words.len() {
         return false;
     }
-    if let Some(d) = zeroed && (d as usize) < b.words.len() {
-        let i = d as usize;
-        return a.words[i] == 0 && a.words[..i] == b.words[..i] && a.words[i + 1..] == b.words[i + 1..];
+    match zeroed.map(|d| d as usize).filter(|&d| d < b.words.len()) {
+        Some(d) => a.words[d] == 0 && a.words[..d] == b.words[..d] && a.words[d + 1..] == b.words[d + 1..],
+        None => a.words == b.words,
     }
-    a.words == b.words
 }
 
 /// `LARP_MESH_STEPS`: the counters of what a replayed item sets again that the item before had set.
@@ -665,7 +663,11 @@ fn mesh_replay_compare(compute: bool, it: &DeferredMesh, prev: Option<&DeferredM
         let (pargs, pskip, pbase) = if compute { (&p.compute_args, Some(p.records_cs), p.base) } else { (&p.graphics_args, p.records_vs, None) };
         // (what the item before left: its records' parameter is the indirect command's, its group
         // base's dword zeroed)
-        if unchanged_arg(h, param, pargs, pskip, pbase) {
+        if Some(param) == pskip {
+            continue;
+        }
+        let zeroed = pbase.filter(|b| b.0 == param).map(|b| b.1);
+        if pargs.get(param as usize).is_some_and(|ph| same_arg(h, ph, zeroed)) {
             // (the "same" counter follows its counter)
             // SAFETY: `Ctr` is a `usize` enum and each of these counters is followed by its "same".
             add(unsafe { std::mem::transmute::<usize, Ctr>(c as usize + 1) }, 1);
@@ -675,17 +677,8 @@ fn mesh_replay_compare(compute: bool, it: &DeferredMesh, prev: Option<&DeferredM
 
 /// `LARP_MESH_STEPS`: what deferring `item` cloned, and how much of it the item before in the
 /// batch (`prev`) had the same.
-fn mesh_defer_stats(item: &DeferredMesh, prev: Option<&DeferredMesh>, source: &[Vec<Had>; 2]) {
+fn mesh_defer_stats(item: &DeferredMesh, prev: Option<&DeferredMesh>) {
     use crate::meshsteps::{Ctr, add};
-    for h in source.iter().flatten().filter(|h| !h.words.is_empty()) {
-        let (blocks, bytes) = match h.kind {
-            0 => (Ctr::SRC_UNKNOWN, Ctr::SRC_UNKNOWN_BYTES),
-            k if k == Arg::Constants as u8 => (Ctr::SRC_CONSTANTS, Ctr::SRC_CONSTANT_BYTES),
-            _ => (Ctr::SRC_VIEWS, Ctr::SRC_VIEW_BYTES),
-        };
-        add(blocks, 1);
-        add(bytes, h.words.len() as u64 * 4);
-    }
     let mut bytes = 0u64;
     for args in [&item.compute_args, &item.graphics_args] {
         add(Ctr::HAD_VEC, u64::from(!args.is_empty()));
@@ -712,7 +705,7 @@ fn mesh_defer_stats(item: &DeferredMesh, prev: Option<&DeferredMesh>, source: &[
         let mut all = true;
         for k in 0..n {
             let (x, y) = (a.get(k).unwrap_or(&none), b.get(k).unwrap_or(&none));
-            let eq = (x.kind == 0 && y.kind == 0) || same_arg(x, y, None);
+            let eq = x.kind == y.kind && (x.kind == 0 || (x.value == y.value && x.words == y.words));
             all &= eq;
             if x.kind != 0 {
                 add(params, 1);
@@ -778,6 +771,8 @@ pub(crate) struct State {
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
+    /// The stencil reference the last batch left set.
+    stencil_batched: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
     /// The quad sample mask the title set since it last set a pipeline
     /// ([`State::set_quad_mask`]); none: the pipeline's own sample mask on all
@@ -816,6 +811,9 @@ pub(crate) struct State {
     /// own, so no barrier stands between a part's draw and the next part's compute pass
     /// ([`State::records_place`], `crate::meshrecords::ring_on`).
     records_ring: (u64, u64),
+    /// Records buffer halves: the list, the half its last batch used, and whether that batch
+    /// waited (then the next one can skip its wait).
+    records_halves: (u64, u8, bool),
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -866,7 +864,6 @@ pub(crate) struct State {
     /// (`crate::meshrecords::batch_size`, [`State::flush_mesh`]), and the
     /// title's heaps they were bound with.
     deferred: Vec<DeferredMesh>,
-    deferred_pool: cpu::Batch,
     deferred_heaps: [usize; 2],
     /// The blocks the list handed out to the title (`list.rs`,
     /// `allocate_upload`) since its reset.
@@ -2334,42 +2331,9 @@ const SHORT_WATCH: u64 = 4 << 20;
 /// and end in title memory, each with the number of views there. The span
 /// they cover is from the lowest beginning to the highest end.
 struct Span {
-    ranges: heap_ranges::Ranges,
     shadow: std::sync::Arc<crate::shadow::Shadow>,
-}
-
-// LARP_HEAP_BATCH=1 opts into the single-lock path. For comparisons,
-// LARP_HEAP_BATCH_WINDOW=N alternates every N host FPS reports.
-static HEAP_BATCH_WINDOWS: AtomicU64 = AtomicU64::new(0);
-static HEAP_BATCH_NS: AtomicU64 = AtomicU64::new(0);
-static HEAP_BATCH_CALLS: AtomicU64 = AtomicU64::new(0);
-
-fn heap_batch_period() -> u64 {
-    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("LARP_HEAP_BATCH_WINDOW").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
-}
-
-fn heap_batch_on() -> bool {
-    if cfg!(feature = "diagnostics") {
-        return false;
-    }
-    let period = heap_batch_period();
-    if period > 0 {
-        return HEAP_BATCH_WINDOWS.load(Ordering::Relaxed) / period % 2 == 1;
-    }
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("LARP_HEAP_BATCH").is_ok_and(|v| v == "1"))
-}
-
-pub(crate) fn heap_batch_window() {
-    if heap_batch_period() == 0 {
-        return;
-    }
-    let active = heap_batch_on();
-    let n = HEAP_BATCH_WINDOWS.fetch_add(1, Ordering::Relaxed);
-    let ns = HEAP_BATCH_NS.swap(0, Ordering::Relaxed);
-    let calls = HEAP_BATCH_CALLS.swap(0, Ordering::Relaxed);
-    tracing::info!("heap batch window {n}: active={active} passes={calls} ns={ns}");
+    from: std::collections::BTreeMap<u64, u32>,
+    to: std::collections::BTreeMap<u64, u32>,
 }
 
 impl Picked {
@@ -2394,7 +2358,15 @@ impl Picks {
         if let Some((shadow, from, to)) = &was.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
-                if span.ranges.remove(*from, *to) {
+                for (ends, at) in [(&mut span.from, from), (&mut span.to, to)] {
+                    if let Some(n) = ends.get_mut(at) {
+                        *n -= 1;
+                        if *n == 0 {
+                            ends.remove(at);
+                        }
+                    }
+                }
+                if span.from.is_empty() {
                     self.spans.remove(&key);
                 }
                 self.views -= 1;
@@ -2423,9 +2395,11 @@ impl Picks {
         if let Some((shadow, from, to)) = &picked.copy {
             let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| Span {
                 shadow: shadow.clone(),
-                ranges: Default::default(),
+                from: Default::default(),
+                to: Default::default(),
             });
-            span.ranges.insert(*from, *to);
+            *span.from.entry(*from).or_default() += 1;
+            *span.to.entry(*to).or_default() += 1;
             self.views += 1;
         }
         if picked.watch.1 - picked.watch.0 <= SHORT_WATCH {
@@ -2601,7 +2575,7 @@ enum Arg {
 }
 
 /// One root parameter's argument as the host list has it.
-#[derive(Default, Clone)]
+#[derive(Default)]
 struct Had {
     /// 0 while not known, else the [`Arg`].
     kind: u8,
@@ -2610,6 +2584,27 @@ struct Had {
     /// A block of constants.
     words: Vec<u32>,
 }
+
+impl Clone for Had {
+    fn clone(&self) -> Self {
+        Had { kind: self.kind, value: self.value, words: self.words.clone() }
+    }
+
+    /// Into the constants' memory `self` has (a gathered item's arguments, [`ARGS`]).
+    fn clone_from(&mut self, from: &Self) {
+        self.kind = from.kind;
+        self.value = from.value;
+        self.words.clone_from(&from.words);
+    }
+}
+
+thread_local! {
+    /// The argument vectors (compute, graphics) of items a batch has replayed, for the next
+    /// gathered: each item cloned both, and a vector of constants for every block in them.
+    static ARGS: std::cell::RefCell<Vec<(Vec<Had>, Vec<Had>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+/// The most of them kept: two batches' worth.
+const ARGS_KEPT: usize = 256;
 
 /// The root arguments the host list has, by bind point (graphics, compute)
 /// and root parameter, as the binds sent them under the root signature set
@@ -2628,8 +2623,6 @@ struct Had {
 /// ([`Sent::forget`]).
 #[derive(Default)]
 struct Sent {
-    /// True only inside the compute bind of a mesh item replayed by flush_mesh.
-    capture_compute: bool,
     had: [Vec<Had>; 2],
     /// Whether the last [`Sent::set`] or [`Sent::constants`] found the argument as the list had it
     /// (`LARP_DRAW_CALLS`).
@@ -2661,7 +2654,7 @@ impl Sent {
     /// root parameter `param`, unless the list has it there.
     ///
     /// # Safety
-    /// The root signature is installed now or by the deferred replay. The address is
+    /// An open list with the root signature of `param` set; the address is
     /// in memory that lives until the list has run, the handle in the bound
     /// heap.
     unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
@@ -2675,9 +2668,6 @@ impl Sent {
         }
         (had.kind, had.value) = (kind as u8, value);
         self.same = false;
-        if self.capture_compute && compute {
-            return;
-        }
         add(if table { N::RootTables } else { N::RootViews }, 1);
         let l = &list.list;
         let call = match kind {
@@ -2706,7 +2696,7 @@ impl Sent {
     /// unless the list has them there.
     ///
     /// # Safety
-    /// The root signature is installed now or by the deferred replay. Values cover
+    /// An open list with the root signature of `param` set; `values` covers
     /// the parameter.
     unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
         use crate::tablefill::{N, add};
@@ -2721,9 +2711,6 @@ impl Sent {
         had.kind = Arg::Constants as u8;
         had.words.clear();
         had.words.extend_from_slice(values);
-        if self.capture_compute && compute {
-            return;
-        }
         add(N::RootConstants, 1);
         let (l, count) = (&list.list, values.len() as u32);
         // SAFETY: the caller's.
@@ -2789,6 +2776,7 @@ impl State {
             scissors,
             blend,
             stencil,
+            stencil_batched,
             depth_bounds,
             quad_mask,
             quad_classed,
@@ -2803,6 +2791,7 @@ impl State {
             host_heaps,
             heap_tables,
             records_ring,
+            records_halves,
             dynamic,
             held,
             live,
@@ -2816,7 +2805,6 @@ impl State {
             list_views,
             tables_gone,
             deferred,
-            deferred_pool,
             deferred_heaps,
             upload_blocks,
             part,
@@ -2851,6 +2839,7 @@ impl State {
         scissors.reuse();
         *blend = None;
         *stencil = None;
+        *stencil_batched = None;
         *depth_bounds = None;
         *quad_mask = None;
         *quad_classed = None;
@@ -2866,9 +2855,9 @@ impl State {
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
         *records_ring = (0, 0);
+        *records_halves = (0, 0, false);
         // (a list cleared with executions still gathered drops them: its recording ended)
         deferred.clear();
-        *deferred_pool = cpu::Batch::default();
         *deferred_heaps = [0; 2];
         dynamic.reuse();
         held.reuse();
@@ -3273,7 +3262,12 @@ impl State {
         true
     }
 
+    /// Like the other state setters below, this only ends a mesh batch when the value changes.
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        if self.viewports.is_empty() || !viewports_eq(&self.viewports, viewports) {
+            crate::meshsteps::reason(crate::meshsteps::Ctr::R_STATE_CHANGE);
+            self.flush_mesh(list);
+        }
         if self.cache_viewports(viewports) {
             crate::draw::viewports(list, viewports);
         }
@@ -3289,6 +3283,10 @@ impl State {
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        if self.scissors.is_empty() || !rects_eq(&self.scissors, rects) {
+            crate::meshsteps::reason(crate::meshsteps::Ctr::R_STATE_CHANGE);
+            self.flush_mesh(list);
+        }
         if self.cache_scissors(rects) {
             crate::draw::scissors(list, rects);
         }
@@ -3305,6 +3303,10 @@ impl State {
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        if !matches!((self.blend, factor), (Some(prev), Some(next)) if f32_array_eq(&prev, next)) {
+            crate::meshsteps::reason(crate::meshsteps::Ctr::R_STATE_CHANGE);
+            self.flush_mesh(list);
+        }
         if self.cache_blend_factor(factor) {
             crate::draw::blend_factor(list, factor);
         }
@@ -3319,6 +3321,15 @@ impl State {
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        if self.stencil != Some(reference) {
+            // Each batched draw sets its own reference.
+            if !self.deferred.is_empty() && batch_stencil() {
+                self.stencil = Some(reference);
+                return;
+            }
+            crate::meshsteps::reason(crate::meshsteps::Ctr::R_STATE_CHANGE);
+            self.flush_mesh(list);
+        }
         if self.cache_stencil_ref(reference) {
             crate::draw::stencil_ref(list, reference);
         }
@@ -3335,6 +3346,10 @@ impl State {
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+        if !matches!(self.depth_bounds, Some(prev) if f32_array_eq(&prev, &[min, max])) {
+            crate::meshsteps::reason(crate::meshsteps::Ctr::R_STATE_CHANGE);
+            self.flush_mesh(list);
+        }
         if self.cache_depth_bounds(min, max) {
             crate::draw::depth_bounds(list, min, max);
         }
@@ -3747,22 +3762,18 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
-        self.bind_mode(list, p, compute, cpu::Pipeline::Immediate)
-    }
-
-    fn bind_mode(&mut self, list: &HostList, p: &HostPipeline, compute: bool, mode: cpu::Pipeline) -> bool {
         let _census = crate::census::binding(self.pipeline);
         match crate::list::timing().then(std::time::Instant::now) {
             Some(started) => {
-                let bound = self.bind_timed(list, p, compute, mode);
+                let bound = self.bind_timed(list, p, compute);
                 crate::list::recorded(crate::list::SITE_BIND, started);
                 bound
             }
-            None => self.bind_timed(list, p, compute, mode),
+            None => self.bind_timed(list, p, compute),
         }
     }
 
-    fn bind_timed(&mut self, list: &HostList, p: &HostPipeline, compute: bool, mode: cpu::Pipeline) -> bool {
+    fn bind_timed(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         let timing = crate::list::timing();
         let at = || timing.then(std::time::Instant::now);
@@ -3812,13 +3823,7 @@ impl State {
             self.host_roots = [0; 2];
         }
         let root = p.root.as_raw() as usize;
-        if compute && self.sent.capture_compute {
-            // Capture starts from unknown arguments, exactly as a fresh root.
-            // Keep the actual host root invalid, including on a failed bind.
-            self.host_roots[1] = 0;
-            self.sent.begin(true);
-            head_same = false;
-        } else if self.host_roots[usize::from(compute)] != root {
+        if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
             crate::drawcalls::timed(crate::drawcalls::Call::SetRootSignature, || unsafe {
                 if compute {
@@ -3833,14 +3838,22 @@ impl State {
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if mode.install(&mut self.host_pipeline, p.pso.as_raw() as usize, || {
+        if GATHERING.get() {
+            // Its batch's replay sets it; none stands as set meanwhile.
+            head_same = false;
+            self.host_pipeline = 0;
+            list.used_pipeline_by(p.pso.as_raw() as usize, &p.name);
+            list.keep(&p.pso);
+            list.keep(&p.root);
+        } else if self.host_pipeline != p.pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
             unsafe { crate::drawcalls::timed(crate::drawcalls::Call::SetPipeline, || l.SetPipelineState(&p.pso)) };
-        }) {
             head_same = false;
+            self.host_pipeline = p.pso.as_raw() as usize;
             list.used_pipeline_by(p.pso.as_raw() as usize, &p.name);
             // The title may release the pipeline before it submits the list.
-            list.keep_pair(&p.pso, &p.root);
+            list.keep(&p.pso);
+            list.keep(&p.root);
         }
         took(crate::list::SITE_BIND_HEAD, head_at);
         crate::drawcalls::piece(crate::drawcalls::Piece::Head, head_same, head_timer);
@@ -4089,6 +4102,14 @@ impl State {
                     let Some(ix) = crate::meshrecords::indices() else { return false };
                     // SAFETY: an open list; the buffer lives as long as the process.
                     unsafe { self.sent.set(list, compute, param, Arg::Uav, ix.gpu) };
+                    took(crate::list::SITE_ROOT_OURS, view_at);
+                    continue;
+                }
+                if slot == larp_shader::emit::SLOT_MESH_PLACE {
+                    // Outside a batch the place is always 0.
+                    let Some(gpu) = crate::indirect::mesh_place(None) else { return false };
+                    // SAFETY: an open list; the buffer lives as long as the process.
+                    unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
                     took(crate::list::SITE_ROOT_OURS, view_at);
                     continue;
                 }
@@ -4658,34 +4679,43 @@ impl State {
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let asks_at = time_now();
         let views = picks.views;
-        let spans = picks.spans.len();
-        let mut bytes = 0u64;
-        if heap_batch_period() > 0 && picks.passes % 30 == 0 {
-            for span in picks.spans.values() {
-                assert_eq!(span.ranges.bounds, span.ranges.read(), "heap span mismatch");
+        let spans: Vec<(&std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
+            .spans
+            .values()
+            .filter_map(|span| Some((&span.shadow, *span.from.keys().next()?, *span.to.keys().next_back()?)))
+            .collect();
+        let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
+        // Memory that is not write-watched is copied whole by every refresh.
+        // It was once refreshed only every 120 frames (unmapped pages read
+        // one by one cost 14 GB a frame in one run, before they were
+        // remembered): streamed geometry then drew from stale buffers, and
+        // the garbage ended runs (the card stopped answering 14-90 frames
+        // into the opening cutscene; with every frame it ran on). The pass
+        // costs some 30 ms a frame this way.
+        static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
+        let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
+        let whole = whole.get_or_insert_with(Default::default);
+        let mut asks = Vec::with_capacity(spans.len());
+        for &(shadow, from, to) in &spans {
+            if shadow.unwatched() {
+                // By the copy's number: a copy made where one let go was
+                // (`shadow::let_go_idle`) has never been refreshed.
+                let key = shadow.id() as usize;
+                // At most one whole refresh of it a frame.
+                const EVERY: u64 = 1;
+                match whole.get(&key) {
+                    Some(&last) if frame < last + EVERY => continue,
+                    _ => {
+                        whole.insert(key, frame);
+                    }
+                }
             }
+            asks.push((shadow, from, to - from, Ask::sized(Who::HeapViews, to - from)));
         }
-        let sample = (heap_batch_period() > 0).then(std::time::Instant::now);
-        let batch = heap_batch_on();
-        let ranges = picks.spans.values().filter_map(|span| {
-            let (from, to) = if batch { span.ranges.bounds } else { span.ranges.read() };
-            bytes += to - from;
-            // Streaming geometry must refresh *every* frame. Suppress only
-            // duplicate whole requests for the same shadow in one frame.
-            span.shadow.claim_heap_refresh(frame).then_some((&span.shadow, from, to - from))
-        });
-        if batch {
-            #[cfg(not(feature = "diagnostics"))]
-            list.defer_heap(ranges);
-        } else {
-            let mut asks = Vec::with_capacity(spans);
-            asks.extend(ranges.map(|(shadow, from, len)| (shadow, from, len, Ask::sized(Who::HeapViews, len))));
-            crate::shadow::Shadow::refresh_many(list, &asks);
-        }
-        if let Some(started) = sample {
-            HEAP_BATCH_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            HEAP_BATCH_CALLS.fetch_add(1, Ordering::Relaxed);
-        }
+        // Taken into the list under one lock of its deferred steps.
+        crate::shadow::Shadow::refresh_many(list, &asks);
+        drop(asks);
+        let spans = spans.len();
         drop(kept);
         took_n(crate::list::SITE_HEAP_PASS_ASKS, asks_at, spans as u64);
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
@@ -4901,6 +4931,28 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        // Replaced by our own clears (`crate::ambient::replaced`).
+        if let Some(stage) = p.stages.first()
+            && crate::ambient::replaced(&stage.shader.hash)
+        {
+            crate::ambient::dispatched(list, self, &stage.shader.hash);
+            return;
+        }
+        // What our pass takes from the probes' activation (`crate::screenprobes`).
+        if let Some(stage) = p.stages.first()
+            && crate::screenprobes::watched(&stage.shader.hash)
+        {
+            crate::screenprobes::noted(&self.table_views(p, true));
+        }
+        // Written by our own pass (`crate::screenprobes`).
+        if let Some(stage) = p.stages.first()
+            && crate::screenprobes::replaced(&stage.shader.hash)
+        {
+            let views = self.table_views(p, true);
+            if crate::screenprobes::dispatched(list, self, &stage.shader.hash, &views) {
+                return;
+            }
+        }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
@@ -4965,6 +5017,14 @@ impl State {
     /// here).
     #[cfg(feature = "diagnostics")]
     fn record_views(&self, p: &HostPipeline, compute: bool) -> Vec<crate::passrec::Named> {
+        self.table_views(p, compute)
+            .into_iter()
+            .map(|(stage, slot, entry, view)| crate::passrec::Named { stage, slot, entry, view })
+            .collect()
+    }
+
+    /// [`Self::record_views`]' views as (stage, table slot, entry, view).
+    fn table_views(&self, p: &HostPipeline, compute: bool) -> Vec<(&'static str, u8, u32, View)> {
         let roots = self.roots_ref(compute);
         let mut out = Vec::new();
         for stage in &p.stages {
@@ -4987,7 +5047,7 @@ impl State {
                 entries.dedup();
                 for k in entries.into_iter().filter(|&k| k < LIST_MOST) {
                     if let Some(view) = crate::descriptor::view(table + u64::from(k) * 32) {
-                        out.push(crate::passrec::Named { stage: stage.shader.stage, slot: table_plan.slot, entry: k, view });
+                        out.push((stage.shader.stage, table_plan.slot, k, view));
                     }
                 }
             }
@@ -5727,6 +5787,13 @@ impl State {
         if self.masked_out() {
             return;
         }
+        // Join the batch if we can (not inside an occlusion query).
+        if !list.queries().open() && self.defer_direct_mesh(list, x) {
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        crate::meshsteps::reason(crate::meshsteps::Ctr::R_DIRECT);
+        self.flush_mesh(list);
         // More than 65,535 groups in a dimension is undefined on the host
         // (D3D12's limit); cut to that, said once.
         let x = if x > 65_535 {
@@ -5789,6 +5856,33 @@ impl State {
     /// pass bound with the title's graphics roots, which writes each group's record, then our draw
     /// of them, one instance a group; in parts of as many groups as the records' buffer holds.
     /// False if it could not run.
+    /// Adds a direct mesh dispatch to the batch as an indirect one that reads row `x` of
+    /// [`crate::meshrecords::direct_args`]. Returns false if it can't be batched.
+    fn defer_direct_mesh(&mut self, list: &HostList, x: u32) -> bool {
+        if x == 0 || x >= crate::meshrecords::DIRECT_ROWS || crate::meshrecords::batch_size() == 0 {
+            return false;
+        }
+        if crate::pipeline::is_skipped(self.pipeline as This) {
+            return false;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return false;
+        };
+        let p = self.quad_pipeline(p);
+        let Some(r) = p.records.as_deref().filter(|r| !r.indexed) else {
+            return false;
+        };
+        let (Some(table), Some(buffer)) = (crate::meshrecords::direct_args(), crate::meshrecords::records()) else {
+            return false;
+        };
+        let per_part = (buffer.bytes / u64::from(r.record_bytes.max(1))).min(65_535) as u32;
+        if x > per_part.min(crate::indirect::most_record_groups()) {
+            return false;
+        }
+        let table = table.0.clone();
+        self.defer_mesh(list, p, r, (&table, u64::from(x) * 12), None, 12)
+    }
+
     fn dispatch_mesh_records(&mut self, list: &HostList, x: u32) -> bool {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -5822,7 +5916,7 @@ impl State {
             return true;
         }
         let mut laps = crate::census::Laps::start();
-        if !self.bind_mesh_records(list, p, r, &mut laps, cpu::Pipeline::Immediate) {
+        if !self.bind_mesh_records(list, p, r, &mut laps) {
             return false;
         }
         #[cfg(feature = "diagnostics")]
@@ -5921,19 +6015,14 @@ impl State {
         p: &HostPipeline,
         r: &MeshRecords,
         laps: &mut crate::census::Laps,
-        mode: cpu::Pipeline,
     ) -> bool {
         std::mem::swap(&mut self.graphics, &mut self.compute);
         self.table_slots.swap(0, 1);
-        // Deferred compute arguments have no consumer until flush_mesh.
-        // Graphics, immediate dispatches and descriptor heaps still bind normally.
-        self.sent.capture_compute = mode == cpu::Pipeline::Replay && capture_roots::enabled();
-        let bound = self.bind_mode(list, &r.cs, true, mode);
-        self.sent.capture_compute = false;
+        let bound = self.bind(list, &r.cs, true);
         std::mem::swap(&mut self.graphics, &mut self.compute);
         self.table_slots.swap(0, 1);
         laps.lap(crate::census::STEP_R_BIND_CS);
-        if !bound || !self.bind_mode(list, p, false, mode) || !self.input_buffers(list, p.slots, false) {
+        if !bound || !self.bind(list, p, false) || !self.input_buffers(list, p.slots, false) {
             return false;
         }
         self.targets_used(list);
@@ -5976,6 +6065,8 @@ impl State {
             return (0, true);
         }
         let id = list.id();
+        // Not a batch: the next batch has to wait.
+        self.records_halves.2 = false;
         let (ring_list, next) = &mut self.records_ring;
         let mut wait = false;
         if *ring_list != id {
@@ -6054,10 +6145,10 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let mut laps = crate::census::Laps::start();
-        // Only this path captures a single non-indexed record. flush_mesh
-        // sets its own clamp, compute and graphics pipelines before execution.
-        let mode = self.deferred_pool.pipeline(self.deferred.is_empty(), cpu::options().defer_pipeline);
-        if !self.bind_mesh_records(list, p, r, &mut laps, mode) {
+        GATHERING.set(defer_pipeline());
+        let bound = self.bind_mesh_records(list, p, r, &mut laps);
+        GATHERING.set(false);
+        if !bound {
             return false;
         }
         crate::meshsteps::lap(crate::meshsteps::Step::D_BIND);
@@ -6066,8 +6157,11 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| self.program_text("indirect mesh"));
         crate::meshsteps::lap(crate::meshsteps::Step::D_NOTE);
-        let (compute_args, graphics_args) =
-            self.deferred_pool.capture(&self.sent.had, self.deferred.is_empty());
+        let (mut compute_args, mut graphics_args) = ARGS.with_borrow_mut(Vec::pop).unwrap_or_default();
+        compute_args.clone_from(&self.sent.had[1]);
+        crate::meshsteps::lap(crate::meshsteps::Step::D_HAD_C);
+        graphics_args.clone_from(&self.sent.had[0]);
+        crate::meshsteps::lap(crate::meshsteps::Step::D_HAD_G);
         let item = DeferredMesh {
             cs: (r.cs.pso.clone(), r.cs.root.clone()),
             draw: r.draw.then(|| (p.pso.clone(), p.root.clone())),
@@ -6075,6 +6169,8 @@ impl State {
             graphics_args,
             records_cs,
             records_vs: records_param(p),
+            place_cs: place_param(&r.cs),
+            place_vs: place_param(p),
             base: group_base(&r.cs),
             src: (src.0.clone(), src.1),
             count: count.map(|(b, at)| (b.clone(), at)),
@@ -6082,6 +6178,7 @@ impl State {
             per_part,
             corners: r.corners,
             rb: r.record_bytes,
+            stencil: self.stencil,
             // (diagnostics: with the state its bind read, each table's views and what the host heap
             // holds at their slots, `State::op_text`, for a removal in the batch)
             #[cfg(feature = "diagnostics")]
@@ -6091,12 +6188,14 @@ impl State {
         };
         crate::meshsteps::lap(crate::meshsteps::Step::D_COM);
         if crate::meshsteps::on() {
-            mesh_defer_stats(&item, self.deferred.last(), &self.sent.had);
+            mesh_defer_stats(&item, self.deferred.last());
             crate::meshsteps::skip();
         }
         crate::meshsteps::phase(1);
-        list.keep_pair(&r.cs.pso, &r.cs.root);
-        list.keep_pair(&p.pso, &p.root);
+        list.keep(&r.cs.pso);
+        list.keep(&r.cs.root);
+        list.keep(&p.pso);
+        list.keep(&p.root);
         list.keep(src.0);
         if let Some((b, _)) = count {
             list.keep(b);
@@ -6105,7 +6204,7 @@ impl State {
         crate::meshsteps::lap(crate::meshsteps::Step::D_KEEP);
         self.deferred.push(item);
         self.deferred_heaps = self.heaps;
-        // Restore the title's topology even when the PSO is deferred.
+        // What the binds sent stands on the host list; the title's topology is set again.
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -6127,18 +6226,25 @@ impl State {
     /// each execution alone took two or three. Called before anything else is recorded into
     /// the list (`crate::list`), and when a batch is full.
     pub(crate) fn flush_mesh(&mut self, list: &HostList) {
-        use crate::meshsteps::{Ctr, Step, add, lap, skip};
         let why = crate::meshsteps::take_reason();
         if self.deferred.is_empty() {
             return;
         }
+        self.stencil_batched = None;
+        self.flush_mesh_items(list, why);
+        // Put the title's stencil reference back.
+        if let Some(reference) = self.stencil
+            && self.stencil_batched != Some(reference)
+        {
+            crate::draw::stencil_ref(list, reference);
+        }
+    }
+
+    fn flush_mesh_items(&mut self, list: &HostList, why: crate::meshsteps::Ctr) {
+        use crate::meshsteps::{Ctr, Step, add, lap, skip};
         let steps = crate::meshsteps::on();
         // Read once: the path cannot change in the middle of a flush.
         let shortcuts = crate::recordshortcuts::on();
-        let mut binds = group::Binds {
-            enabled: group::active(cpu::options().skip_binds),
-            ..Default::default()
-        };
         crate::meshsteps::flush_begin(why, self.deferred.len());
         let _ctx = crate::meshsteps::enter(2);
         let mut laps = crate::census::Laps::start();
@@ -6150,44 +6256,58 @@ impl State {
         let l = &list.list;
         crate::cardzones::own(list, "layer: mesh records batch, clamps");
         lap(Step::F_PRE);
-        // What read or wrote the records before; then the place back to 0, before the clamps.
-        crate::meshrecords::before_compute(list, buffer, true, None);
+        // Batches alternate the two halves. The previous batch's wait already covers this
+        // half, so a batch only waits every other time.
+        let halves = crate::meshrecords::halves_on();
+        let (half, wait) = if halves {
+            let id = list.id();
+            let (owner, last, clean) = &mut self.records_halves;
+            if *owner != id {
+                (*owner, *last, *clean) = (id, 1, false);
+            }
+            let half = 1 - *last;
+            let wait = !*clean;
+            *last = half;
+            *clean = wait;
+            (half, wait)
+        } else {
+            (0, true)
+        };
+        let half_bytes = if halves { buffer.bytes / 2 } else { buffer.bytes };
+        let (start, limit) = if half == 1 { (half_bytes, buffer.bytes) } else { (0, half_bytes) };
+        let places_from = usize::from(half) * crate::indirect::MOST_PLACES;
+        // Wait for earlier users of the records, then reset the place to the half's start.
+        crate::meshrecords::before_compute(list, buffer, wait, None);
         lap(Step::F_BARRIER0);
-        let packed = crate::indirect::pack::active();
-        let reuse_clamp = !packed && group::active(cpu::options().reuse_clamp);
-        let Some(clamp_batch) = crate::indirect::begin_mesh_batch(list, reuse_clamp, packed) else {
+        if !crate::indirect::mesh_records_batch_start(list, start) {
             once!("mesh records: a batch could not start (no clamp), its executions dropped");
             return;
-        };
+        }
+        lap(Step::F_START);
+        crate::meshrecords::compute_to_compute(list);
         lap(Step::F_BARRIER0);
-        let mut args = Vec::with_capacity(items.len());
-        let mut saved = 0;
-        while args.len() < items.len() {
-            let rest = &items[args.len()..];
-            if packed && rest.len() >= 2 {
-                if let Some(n) = pack_run(list, rest, (buffer.gpu, buffer.bytes), &mut args) {
-                    saved += n - 1;
-                    continue;
+        let fold: Vec<crate::indirect::FoldItem<'_>> = items
+            .iter()
+            .enumerate()
+            .map(|(k, it)| {
+                note_batched(list, it, "clamp");
+                crate::indirect::FoldItem {
+                    src: (&it.src.0, it.src.1),
+                    count: it.count.as_ref().map(|(b, at)| (b, *at)),
+                    stride: it.stride,
+                    sizes: (it.per_part, it.corners, it.rb),
+                    k: places_from + k,
                 }
-            }
-            let it = &rest[0];
-            note_batched(list, it, "clamp");
-            let a = crate::indirect::mesh_records_batch_args(
-                &clamp_batch,
-                (&it.src.0, it.src.1),
-                it.count.as_ref().map(|(b, at)| (b, *at)),
-                it.stride,
-                (it.per_part, it.corners, it.rb),
-                (buffer.gpu, buffer.bytes),
-            );
-            lap(Step::F_A_TAIL);
-            args.push(a);
-        }
-        if packed {
-            crate::indirect::pack::report(items.len(), saved);
-        }
+            })
+            .collect();
+        let args = crate::indirect::mesh_batch_clamps(list, &fold, (buffer.gpu, limit));
+        drop(fold);
+        lap(Step::F_A_TAIL);
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
         lap(Step::F_WAIT);
+        crate::meshrecords::clamp_to_records(list);
+        let plain = (crate::meshrecords::plain_signature(false), crate::meshrecords::plain_signature(true));
+        let skip_binds = skip_binds();
         crate::cardzones::own(list, "layer: mesh records batch, compute");
         // SAFETY: an open list; the pipelines and root signatures are held by the items (and
         // the list keeps them), the arguments' places are the list's scratch; each item's root
@@ -6200,8 +6320,32 @@ impl State {
             // (`crate::recordshortcuts`); kept for this loop of this flush only.
             let mut sigs = crate::recordshortcuts::Reuse::new(shortcuts);
             skip();
-            for (it, a) in items.iter().zip(&args) {
+            for (k, (it, a)) in items.iter().zip(&args).enumerate() {
                 let Some((res, at)) = a else { continue };
+                // No root argument: the place comes through the place view.
+                if let (Some(place), Some(signature), Some(gpu)) =
+                    (it.place_cs, plain.0.as_ref(), crate::indirect::mesh_place(Some(places_from + k)))
+                {
+                    let same_root = it.cs.1.as_raw() as usize == root;
+                    if !same_root {
+                        l.SetComputeRootSignature(&it.cs.1);
+                        root = it.cs.1.as_raw() as usize;
+                    }
+                    let prior = prev.filter(|_| skip_binds);
+                    replay_args(l, true, &it.compute_args, Some(it.records_cs), prior.filter(|_| same_root).map(|p| before(p, true)));
+                    l.SetComputeRootUnorderedAccessView(it.records_cs, buffer.gpu);
+                    l.SetComputeRootUnorderedAccessView(place, gpu);
+                    if let Some((param, dword)) = it.base {
+                        l.SetComputeRoot32BitConstant(param, 0, dword);
+                    }
+                    if !prior.is_some_and(|p| p.cs.0.as_raw() == it.cs.0.as_raw()) {
+                        l.SetPipelineState(&it.cs.0);
+                    }
+                    note_batched(list, it, "compute");
+                    l.ExecuteIndirect(signature, 1, res, *at + crate::indirect::BATCH_DISPATCH_WORDS_AT, None, 0);
+                    prev = Some(it);
+                    continue;
+                }
                 let key = (it.cs.1.as_raw() as usize, it.records_cs, false);
                 let Some(signature) = sigs.get(key, || crate::meshrecords::batch_signature(&it.cs.1, it.records_cs, false)) else {
                     continue;
@@ -6220,15 +6364,13 @@ impl State {
                     prev_sig = sig;
                     skip();
                 }
-                let prior = prev.filter(|_| binds.enabled && same_root);
-                binds.args += replay_args(l, true, &it.compute_args, Some(it.records_cs), prior);
+                let prior = prev.filter(|_| skip_binds);
+                replay_args(l, true, &it.compute_args, Some(it.records_cs), prior.filter(|_| same_root).map(|p| before(p, true)));
                 if let Some((param, dword)) = it.base {
                     l.SetComputeRoot32BitConstant(param, 0, dword);
                 }
                 lap(Step::C_BASE);
-                if prior.is_some_and(|p| p.cs.0.as_raw() == it.cs.0.as_raw()) {
-                    binds.pipelines += 1;
-                } else {
+                if !prior.is_some_and(|p| p.cs.0.as_raw() == it.cs.0.as_raw()) {
                     l.SetPipelineState(&it.cs.0);
                 }
                 lap(Step::C_PSO);
@@ -6241,17 +6383,79 @@ impl State {
         crate::meshrecords::after_compute(list, buffer, None);
         lap(Step::F_AFTER);
         crate::cardzones::own(list, "layer: mesh records batch, draws");
-        let saved = group::replay(list, &items, &args, shortcuts, steps,
-            group::active(cpu::options().group_draws), &mut binds);
-        binds.finish();
-        if saved != 0 {
-            group::saved(saved);
+        // SAFETY: as above.
+        unsafe {
+            l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+            lap(Step::G_TOPO);
+            let mut root = 0usize;
+            let mut prev: Option<&DeferredMesh> = None;
+            let mut prev_sig = 0usize;
+            let mut sigs = crate::recordshortcuts::Reuse::new(shortcuts);
+            for (k, (it, a)) in items.iter().zip(&args).enumerate() {
+                let (Some((res, at)), Some((pso, rs)), Some(param)) = (a, &it.draw, it.records_vs) else {
+                    continue;
+                };
+                if let Some(reference) = it.stencil
+                    && self.stencil_batched != Some(reference)
+                {
+                    crate::draw::stencil_ref(list, reference);
+                    self.stencil_batched = Some(reference);
+                }
+                // Same for the draw.
+                if let (Some(_), Some(place), Some(signature), Some(gpu)) = (
+                    it.place_cs,
+                    it.place_vs,
+                    plain.1.as_ref(),
+                    crate::indirect::mesh_place(Some(places_from + k)),
+                ) {
+                    let same_root = rs.as_raw() as usize == root;
+                    if !same_root {
+                        l.SetGraphicsRootSignature(rs);
+                        root = rs.as_raw() as usize;
+                    }
+                    let prior = prev.filter(|_| skip_binds);
+                    replay_args(l, false, &it.graphics_args, Some(param), prior.filter(|_| same_root).map(|p| before(p, false)));
+                    l.SetGraphicsRootUnorderedAccessView(param, buffer.gpu);
+                    l.SetGraphicsRootUnorderedAccessView(place, gpu);
+                    if !prior.is_some_and(|p| p.draw.as_ref().is_some_and(|(old, _)| old.as_raw() == pso.as_raw())) {
+                        l.SetPipelineState(pso);
+                    }
+                    note_batched(list, it, "draw");
+                    l.ExecuteIndirect(signature, 1, res, *at + crate::indirect::BATCH_DRAW_WORDS_AT, None, 0);
+                    prev = Some(it);
+                    continue;
+                }
+                let key = (rs.as_raw() as usize, param, true);
+                let Some(signature) = sigs.get(key, || crate::meshrecords::batch_signature(rs, param, true)) else {
+                    continue;
+                };
+                lap(Step::G_SIG);
+                let same_root = rs.as_raw() as usize == root;
+                if !same_root {
+                    l.SetGraphicsRootSignature(rs);
+                    root = rs.as_raw() as usize;
+                }
+                lap(Step::G_ROOT);
+                if steps {
+                    mesh_replay_compare(false, it, prev, same_root);
+                    let sig = windows::core::Interface::as_raw(signature) as usize;
+                    add(Ctr::SIG_SAME_G, u64::from(sig == prev_sig));
+                    prev_sig = sig;
+                    skip();
+                }
+                let prior = prev.filter(|_| skip_binds);
+                replay_args(l, false, &it.graphics_args, Some(param), prior.filter(|_| same_root).map(|p| before(p, false)));
+                if !prior.is_some_and(|p| p.draw.as_ref().is_some_and(|(old, _)| old.as_raw() == pso.as_raw())) {
+                    l.SetPipelineState(pso);
+                }
+                lap(Step::G_PSO);
+                note_batched(list, it, "draw");
+                l.ExecuteIndirect(signature, 1, res, *at + crate::indirect::BATCH_DRAW_AT, None, 0);
+                lap(Step::G_EXEC);
+                prev = Some(it);
+            }
         }
         let dropped = args.iter().filter(|a| a.is_none()).count();
-        self.deferred_pool.report_pipeline(items.len(), dropped);
-        if reuse_clamp {
-            group::reused_clamps(items.len() - dropped);
-        }
         add(Ctr::NO_CLAMP, dropped as u64);
         skip();
         crate::meshrecords::batched(items.len(), dropped);
@@ -6266,7 +6470,14 @@ impl State {
         // records' buffer again (`State::records_place`: as a list's first part).
         self.records_ring = (0, 0);
         lap(Step::F_TAIL);
-        self.deferred_pool.recycle(&mut items);
+        ARGS.with_borrow_mut(|kept| {
+            for it in &mut items {
+                if kept.len() >= ARGS_KEPT {
+                    break;
+                }
+                kept.push((std::mem::take(&mut it.compute_args), std::mem::take(&mut it.graphics_args)));
+            }
+        });
         drop(items);
         drop(args);
         lap(Step::F_DROP);
@@ -6349,7 +6560,7 @@ impl State {
         // (The clamp bound its own compute pipeline and root.)
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
-        if !self.bind_mesh_records(list, p, r, &mut laps, cpu::Pipeline::Immediate) {
+        if !self.bind_mesh_records(list, p, r, &mut laps) {
             return false;
         }
         #[cfg(feature = "diagnostics")]
@@ -6979,9 +7190,14 @@ impl State {
                 // its entries this fill has the records of.
                 let before = (built.prior && alive(built)).then(|| (built.layout == layout).then(|| alike(built)));
                 let here = before.flatten();
-                let best = cpu::shelf_winner(shelf, here, layout, alive, alike, cpu::options().prune_shelf);
+                let best = shelf
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| b.made && b.layout == layout && alive(b))
+                    .map(|(j, b)| (alike(b), j))
+                    .max();
                 match best {
-                    Some(j) => {
+                    Some((alike_there, j)) if here.is_none_or(|h| alike_there > h) => {
                         std::mem::swap(built, &mut *shelf[j]);
                         let mut was = shelf.remove(j);
                         if before.is_some() {
@@ -6994,11 +7210,8 @@ impl State {
                         built.prior = true;
                         shelved = true;
                     }
-                    None if before.is_some() && here != Some(built.entries.len()) => {
+                    _ if before.is_some() && here != Some(built.entries.len()) => {
                         let mut kept = if shelf.len() >= most { shelf.remove(0) } else { Box::default() };
-                        if crate::tablesteps::on() {
-                            crate::tablesteps::shelf_copy(cpu::copy_bytes(built));
-                        }
                         kept.copy_from(built);
                         (kept.made, kept.prior) = (true, false);
                         shelf.push(kept);
@@ -7019,10 +7232,7 @@ impl State {
             std::mem::swap(&mut built.bytes, &mut built.before_bytes);
             built.entries.clear();
             built.bytes.clear();
-            let decoding = crate::tablesteps::begin();
-            let count = tablefill::entries(described, &mut built.entries);
-            crate::tablesteps::end(decoding, crate::tablesteps::ENTRIES);
-            let count = count?;
+            let count = tablefill::entries(described, &mut built.entries)?;
             const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
             let from_before = from_before
                 && count == built.count
@@ -8040,6 +8250,12 @@ impl State {
             self.before_shown_target(list, vertices == 3 && instances == 1);
         }
         let ready = self.prepare(list, false);
+        if vertices == 3
+            && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && p.room_mark
+        {
+            crate::ambient::room_marked(self.stencil.unwrap_or(0) & 8 != 0);
+        }
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
@@ -8533,6 +8749,10 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            // Indirect dispatches too: the probe rays' miss pass is one.
+            if let Some(stage) = p.stages.first() {
+                crate::ambient::dispatched(list, self, &stage.shader.hash);
+            }
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -8955,6 +9175,7 @@ fn readable(
             // the title has it: nothing to find afterwards.
             if STORES.get() {
                 shadow.gpu_writes(list, address, len);
+                crate::ambient::seen_buffer(&shadow, address, len, crate::descriptor::host::buffer_view_format(view));
             } else {
                 #[cfg(feature = "diagnostics")]
                 {
@@ -9010,6 +9231,7 @@ fn readable(
                 // mask's source (by the view's format).
                 if let Some(desc) = title_view {
                     crate::ambient::stencil_read(copy, desc[0]);
+                    crate::ambient::depth_read(copy, desc[0]);
                 }
                 // Read through a view in another format by a command that
                 // also writes it (`CS_ScreenProbes_PrefilterRadianceMips`):
@@ -9043,7 +9265,7 @@ fn readable(
                 }
             }
         }
-        (View::Unordered(resource, _, _), ResourceType::Uav) => {
+        (View::Unordered(resource, _, uav), ResourceType::Uav) => {
             #[cfg(feature = "diagnostics")]
             if found == drawstat::OTHER {
                 found = drawstat::TEXTURE_UNORDERED;
@@ -9070,7 +9292,10 @@ fn readable(
                     // twin's, which holds what the texture does from the
                     // title's barrier into that layout on
                     // (`HostList::twin_in`).
-                    Some(twin) => list.holds_twin(twin),
+                    Some(twin) => {
+                        list.holds_twin(twin);
+                        list.twin_wrote(copy, crate::resource::twin_view_planes(twin, uav.as_ref()));
+                    }
                     None => CAST_USE.with_borrow_mut(|c| c.wrote(*resource)),
                 }
             }

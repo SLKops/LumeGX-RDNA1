@@ -1,0 +1,76 @@
+name: Release to Discord
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to announce
+        required: true
+
+jobs:
+  announce:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Post a release summary
+        env:
+          WEBHOOK: ${{ secrets.DISCORD_RELEASES_WEBHOOK }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          gh release view "$TAG" --json tagName,name,url,body,isPrerelease > release.json
+          python3 - <<'PY'
+          import json, os, re, urllib.request
+
+          rel = json.load(open("release.json"))
+          hook = os.environ["WEBHOOK"] + "?wait=true"
+
+          def post(embed):
+              req = urllib.request.Request(
+                  hook,
+                  data=json.dumps({"username": "LumeGX", "embeds": [embed]}).encode(),
+                  headers={"Content-Type": "application/json", "User-Agent": "lumegx-release-bot"},
+              )
+              urllib.request.urlopen(req).read()
+
+          def chunks(text, size=3800):
+              out, cur = [], ""
+              for line in text.splitlines(keepends=True):
+                  if len(cur) + len(line) > size and cur:
+                      out.append(cur); cur = ""
+                  while len(line) > size:
+                      out.append(line[:size]); line = line[size:]
+                  cur += line
+              if cur.strip():
+                  out.append(cur)
+              return out
+
+          # summary: English section, its first line and the bold leads of "What improved"
+          body = rel["body"] or ""
+          en = re.search(r"^## English[^\n]*\n(.*?)(?=^## (?!#)|\Z)", body, flags=re.M | re.S)
+          body = (en.group(1) if en else body).strip()
+          first = next((l.strip() for l in body.splitlines() if l.strip() and not l.startswith("#")), "")
+          sec = re.search(r"^### (What improved|What's new|What.s new|Changes|Highlights)[^\n]*\n(.*?)(?=^### |\Z)",
+                          body, flags=re.M | re.S | re.I)
+          lines = []
+          for l in (sec.group(2) if sec else "").splitlines():
+              lead = re.match(r"^(\s*[-*]\s+)?\*\*(.+?)\*\*", l)
+              if lead:
+                  lines.append(("    ◦ " if lead.group(1) else "• ") + lead.group(2).rstrip(".:"))
+          if not lines:
+              lines = [re.sub(r"\s+", " ", body)[:600] + "…"]
+          kind = "Pre-release" if rel["isPrerelease"] else "Release"
+          desc = first + "\n\n**What's new**\n" + "\n".join(lines)
+          desc += f"\n\n📥 [Download and full notes]({rel['url']})"
+          post({
+              "title": f"{kind}: {rel['name'] or rel['tagName']}",
+              "url": rel["url"],
+              "description": desc[:4000],
+              "color": 0xE67E22 if rel["isPrerelease"] else 0x2ECC71,
+              "footer": {"text": "LumeGX · native PC port for AMD RDNA 1 GPUs · bring your own game copy"},
+          })
+          PY

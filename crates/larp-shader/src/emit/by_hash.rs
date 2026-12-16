@@ -67,9 +67,76 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
 
+/// The phone screen's program (`PS_DeferredTextured`, 909d7b7af414d9e0): the length and key of
+/// its code.
+const PHONE_LEN: usize = 7040;
+const PHONE_FNV: u64 = 0x9d88_3fda_e7bb_eed0;
+
+/// The phone screen's brightness (`LARP_PHONE_SCREEN`: 1, 2 or 4, default 2; `0` or `off`:
+/// the title's code). The program scales the screen's colour by the reciprocal of the
+/// scene's brightness (dword 1 of its 16-byte buffer, slot 41). Outdoors the colour it
+/// scales already carries about 1/exposure; indoors and in cutscenes it does not, and the
+/// screen is black. With the factor, a screen colour of at most 2 is also
+/// divided by the frame's exposure, the 1x1 texture the program already reads (t0+138, the
+/// one the composite reads), and every screen colour is scaled by the factor.
+pub fn phone_screen() -> Option<f32> {
+    static GAIN: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *GAIN.get_or_init(|| {
+        let v = std::env::var("LARP_PHONE_SCREEN").unwrap_or_else(|_| "2".to_owned());
+        let v = v.trim();
+        if v.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        v.parse::<f32>().ok().filter(|k| [1.0, 2.0, 4.0].contains(k))
+    })
+}
+
+/// The phone screen's words for factor `k` (1, 2 or 4), the screen path (material 24) only;
+/// the other path (material 4, lamps and other glowing surfaces) keeps the title's code.
+/// The screen colour's lower clamp at 0 goes (there is no room for both bounds): the colour
+/// is a texture's, scaled by positive factors.
+fn phone_rules(k: f32) -> [(usize, Vec<u32>); 7] {
+    let (omod, konst) = match k as u32 {
+        4 => (2u32, 0xF6u32),
+        2 => (1, 0xF4),
+        _ => (0, 0xF2),
+    };
+    [
+        // v_subrev_f32 v28, 0.5, v9; v_mov_b32 v36, 0 (was s_mov_b32 s5, 0x3d842108)
+        (0x1738, vec![0x0A38_12F0, 0x7E48_0280]),
+        // image_load v34, v36, s[8:15] dmask:1 (the exposure); s_nop (was v_fma v28, v9, s5, ..)
+        (0x1748, vec![0xF000_1108, 0x4002_2224, 0xBF80_0000]),
+        // v_max3_f32 v35, v19, v20, v22; v_mul_f32 v28, 0x3d842108, v28
+        // (was s_waitcnt and the three products with s4)
+        (0x176c, vec![0xD554_0023, 0x045A_2913, 0x1038_38FF, 0x3D84_2108]),
+        // s_waitcnt vmcnt(0) lgkmcnt(0); v_rcp_f32 v34, v34 omod; v_cmp_gt_f32 vcc, 2.0, v35;
+        // v_cndmask_b32 v34, k, v34, vcc; v_mul_legacy_f32 v34, s4, v34 (was the clamps to 65000)
+        (0x1780, vec![0xBF8C_0070, 0xD5AA_0022, 0x0000_0122 | (omod << 27), 0x7C08_46F4, 0x0244_4400 | konst, 0x0E44_4404]),
+        // v *= v34; v_min_f32 v, 65408 (was v_med3_f32 v, 0, v, 65408)
+        (0x17ac, vec![0x0E26_2722, 0x1E26_26FF, 0x477F_8000]),
+        (0x17b8, vec![0x0E28_2922, 0x1E28_28FF, 0x477F_8000]),
+        (0x17c4, vec![0x0E2C_2D22, 0x1E2C_2CFF, 0x477F_8000]),
+    ]
+}
+
+/// Whether `code` is the phone screen's program.
+fn is_phone(code: &[u8]) -> bool {
+    code.len() == PHONE_LEN && code_key(code) == PHONE_FNV
+}
+
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
 /// this host.
 pub(crate) fn replace_code(code: &mut [u8]) {
+    if let Some(k) = phone_screen() {
+        if is_phone(code) {
+            for (at, words) in phone_rules(k) {
+                for (i, word) in words.iter().enumerate() {
+                    code[at + 4 * i..at + 4 * i + 4].copy_from_slice(&word.to_le_bytes());
+                }
+            }
+            return;
+        }
+    }
     let rules: Vec<&Code> = code_rules(code).collect();
     for rule in rules {
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
@@ -462,6 +529,16 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // [`CODE`], by the code of the program `translate` builds from
     // (`NativeProgram::patched_code`), on this host
     let program = super::translated_program(&c).ok();
+    if let (Some(k), Some(p)) = (phone_screen(), program.as_ref()) {
+        if is_phone(&p.code) {
+            for (at, words) in phone_rules(k) {
+                f.u64(4);
+                f.usize(at);
+                f.list(&words, |f, &w| f.u32(w));
+            }
+            any = true;
+        }
+    }
     for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
         let Code { len, fnv, from, to, words, every_host } = rule;
         f.u64(1);
@@ -583,4 +660,43 @@ impl Feed {
             each(self, item);
         }
     }
+}
+
+#[cfg(test)]
+mod phone_tests {
+    use super::*;
+
+    /// The phone's words decode as the loads of dword 3 and the products with the factor,
+    /// each in the place and length of what it replaces.
+    #[test]
+    fn phone_rules_decode_in_place() {
+        let want: [&[&str]; 7] = [
+            &["v_subrev_f32", "v_mov_b32"],
+            &["image_load", "s_nop"],
+            &["v_max3_f32", "v_mul_f32"],
+            &["s_waitcnt", "v_rcp_f32", "v_cmp_gt_f32", "v_cndmask_b32", "v_mul_legacy_f32"],
+            &["v_mul_legacy_f32", "v_min_f32"],
+            &["v_mul_legacy_f32", "v_min_f32"],
+            &["v_mul_legacy_f32", "v_min_f32"],
+        ];
+        // The stretches each replace as many bytes as they write.
+        let stock = [8, 12, 16, 24, 12, 12, 12];
+        for k in [1.0, 2.0, 4.0] {
+            for (i, (at, words)) in phone_rules(k).iter().enumerate() {
+                assert_eq!(words.len() * 4, stock[i], "stretch at {at:#x}");
+                let bytes: Vec<u8> = words.iter().copied().chain([0xBF81_0000]).flat_map(u32::to_le_bytes).collect();
+                let decoded = crate::gfx10::decode(&bytes).unwrap();
+                let names: Vec<&str> = decoded[..decoded.len() - 1].iter().map(|i| i.name().unwrap()).collect();
+                assert_eq!(names, want[i], "stretch at {at:#x}");
+            }
+        }
+        // v_max3_f32 v35, v19, v20, v22
+        let s = phone_rules(2.0)[2].1[1];
+        assert_eq!([s & 0x1ff, (s >> 9) & 0x1ff, (s >> 18) & 0x1ff], [0x113, 0x114, 0x116]);
+        assert_eq!(phone_rules(4.0)[3].1[2], 0x1000_0122);
+        assert_eq!(phone_rules(4.0)[3].1[4], 0x0244_44F6);
+    }
+
+
+
 }

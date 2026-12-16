@@ -744,7 +744,7 @@ impl App {
             "audio_lock" => vec![("auto".into(), t("v_auto")), ("on".into(), t("v_on")), ("off".into(), t("v_off"))],
             "cpu_workers" => vec![("auto".into(), t("v_default")), ("5".into(), "5".into())],
             "world_lod" => vec![("keep".into(), t("beta_keep")), ("default".into(), t("v_default")), ("0.5".into(), "0.5".into())],
-            "mesh_batch" => vec![("32".into(), format!("32 ({})", t("v_default"))), ("64".into(), "64".into()), ("128".into(), "128".into())],
+            "mesh_batch" => vec![("32".into(), format!("128 ({})", t("v_default"))), ("64".into(), "64".into()), ("128".into(), "128".into())],
             "pipeline_wait" => vec![("off".into(), t("v_off_f")), ("4".into(), "4 ms".into()), ("8".into(), "8 ms".into()), ("16".into(), "16 ms".into())],
             _ => Vec::new(),
         };

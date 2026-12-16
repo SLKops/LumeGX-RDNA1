@@ -59,6 +59,28 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_fill(heaps: *mut c_void, out: *mut Fill);
+}
+
+/// How full the heaps of one pool are (`d3d12ma/inside.cpp`'s
+/// `LarpPoolFill`): heaps and their bytes and free bytes; heaps empty, up
+/// to a quarter taken, up to a half, fuller; the bytes and free bytes of
+/// those up to a quarter taken (not empty); the largest free range in a
+/// heap that is not empty; heaps made since the start.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Fill {
+    pub(crate) heaps: u64,
+    pub(crate) bytes: u64,
+    pub(crate) free: u64,
+    pub(crate) empty: u64,
+    pub(crate) quarter: u64,
+    pub(crate) half: u64,
+    pub(crate) fuller: u64,
+    pub(crate) low_bytes: u64,
+    pub(crate) low_free: u64,
+    pub(crate) hole: u64,
+    pub(crate) made: u64,
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -188,4 +210,70 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+/// How full the heaps of the three pools are (textures that are no targets,
+/// targets, textures on 4 KiB); `None` before the first texture. A pass
+/// over every heap and its pieces under each pool's read lock (a texture
+/// placed meanwhile waits): for a line now and then, not a frame.
+pub(crate) fn fill() -> Option<[Fill; 3]> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let mut out = [Fill::default(); 3];
+    // SAFETY: the allocator is live for the run; `out` holds three.
+    unsafe { larp_d3d12ma_fill(allocator.0, out.as_mut_ptr()) };
+    Some(out)
+}
+
+/// The line of [`fill`]'s figures, MB but for the largest holes (KB).
+/// Released heaps are those made less those there now.
+pub(crate) fn fill_line(pools: &[Fill; 3]) -> String {
+    let mb = |b: u64| b >> 20;
+    let one = |name: &str, f: &Fill| {
+        format!(
+            "{name} {} heaps {} MB, {} free [empty {}, to 25% {}, to 50% {}, fuller {}], largest hole in a used heap {} KB, \
+             to 25% hold {} MB ({} free), made {} released {}",
+            f.heaps,
+            mb(f.bytes),
+            mb(f.free),
+            f.empty,
+            f.quarter,
+            f.half,
+            f.fuller,
+            f.hole >> 10,
+            mb(f.low_bytes),
+            mb(f.low_free),
+            f.made,
+            f.made.saturating_sub(f.heaps)
+        )
+    };
+    let [a, b, c] = pools;
+    format!("{}; {}; {}", one("textures", a), one("targets", b), one("small", c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fill_line_names_each_pool_and_its_released_heaps() {
+        let f = Fill {
+            heaps: 3,
+            bytes: 3 * BLOCK,
+            free: BLOCK + (50 << 20),
+            empty: 1,
+            quarter: 1,
+            half: 0,
+            fuller: 1,
+            low_bytes: BLOCK,
+            low_free: 50 << 20,
+            hole: 3 << 20,
+            made: 5,
+        };
+        let line = fill_line(&[f, Fill::default(), Fill::default()]);
+        assert!(line.starts_with(
+            "textures 3 heaps 192 MB, 114 free [empty 1, to 25% 1, to 50% 0, fuller 1], largest hole in a used heap \
+             3072 KB, to 25% hold 64 MB (50 free), made 5 released 2; targets 0 heaps"
+        ), "{line}");
+        assert!(line.contains("; small 0 heaps"));
+    }
 }
