@@ -366,7 +366,7 @@ cbuffer C : register(b0) {
     uint value; uint count; uint width; uint height;
     uint probes; uint tiles; uint have_history; uint has_stencil;
     uint steps; float reach; uint history_w; uint history_h;
-    uint stencil_bits; uint pad0; uint pad1; uint pad2;
+    uint stencil_bits; uint exit_frame; uint exit_cap; uint pad2;
 };
 RWByteAddressBuffer words : register(u0);
 RWTexture2D<uint> image : register(u1);
@@ -559,6 +559,20 @@ groupshared float4 hits[64];
 groupshared float2 logs[64];
 groupshared float4 lights[64];
 
+// The farthest surface within 32 pixels of a sky pixel, along the four axes (0: none, all sky).
+float frame_depth(int2 at, int2 hi) {
+    float far = 0;
+    const int2 axes[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
+    const int steps_out[3] = { 4, 12, 32 };
+    [unroll] for (uint a = 0; a < 4; a++) {
+        [unroll] for (uint k = 0; k < 3; k++) {
+            float d = depth[clamp(at + axes[a] * steps_out[k], 0, hi)];
+            if (d > 0) { far = max(far, lin_depth(d)); break; }
+        }
+    }
+    return far;
+}
+
 // A group a probe slot, a thread a texel: the ray along the texel's direction marched against the depth.
 [numthreads(8, 8, 1)]
 void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
@@ -591,7 +605,13 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
         float3 q = project(inv, origin + dir * t, size);
         if (q.z <= 0.05 || any(q.xy < 0) || any(q.xy > size - 1)) break;
         float d = depth[int2(q.xy)];
-        if (d <= 0) { last = t; sky_at = int2(q.xy); sky_crossed = true; continue; }
+        if (d <= 0) {
+            // Over an opening in the picture. The ray leaves through it only once it is as deep as the
+            // opening's frame (the farthest surface beside it): before that it only passes in front of it.
+            if (exit_frame == 0 || q.z >= 0.9 * frame_depth(int2(q.xy), hi)) { sky_at = int2(q.xy); sky_crossed = true; }
+            last = t;
+            continue;
+        }
         float zs = lin_depth(d);
         float thick = max(0.15, (t - last) * 1.5 + 0.02 * zs);
         if (q.z > zs + 0.01 && q.z < zs + thick) {
@@ -601,10 +621,17 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
         }
         last = t;
     }
+    // Inside, a ray that left through an opening takes the daylight seen there.
+    bool inside = has_stencil != 0 && (stencil[clamp(pixel, 0, hi)].g & stencil_bits) != 0;
+    bool exited = active && !hit && inside && sky_crossed && have_history != 0;
+    float3 daylight = exited ? history[min(sky_at / 2, int2(hsize) - 1)].rgb * scale : 0;
+    bool capped_exit = exited && exit_cap != 0;
     // A hit far brighter than the probe's others (a lamp, the sun on a small surface: a speck once gathered) is
-    // brought to 8 x the geometric mean of the probe's hits, by luminance.
-    float lum = dot(light, float3(0.2126, 0.7152, 0.0722));
-    logs[gi] = hit ? float2(log2(max(lum, 1e-4)), 1) : 0;
+    // brought to 8 x the geometric mean of the probe's hits, by luminance. With exit_cap, the rays that left
+    // through an opening count with the hits and are held the same way: a probe that saw an opening with a
+    // few rays only no longer takes the full daylight on them.
+    float lum = dot(hit ? light : daylight, float3(0.2126, 0.7152, 0.0722));
+    logs[gi] = (hit || capped_exit) ? float2(log2(max(lum, 1e-4)), 1) : 0;
     GroupMemoryBarrierWithGroupSync();
     for (uint a = 32; a > 0; a >>= 1) {
         if (active && gi < a) logs[gi] += logs[gi + a];
@@ -612,6 +639,7 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     }
     float cap = logs[0].y > 0 ? 8 * exp2(logs[0].x / logs[0].y) : 0;
     if (hit && lum > cap) light *= cap / lum;
+    if (capped_exit && lum > cap) daylight *= cap / lum;
     hits[gi] = hit ? float4(light, 1) : 0;
     GroupMemoryBarrierWithGroupSync();
     for (uint b = 32; b > 0; b >>= 1) {
@@ -621,14 +649,13 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     float4 own = hits[0];
     float3 hit_mean = own.w > 0 ? own.rgb / own.w : 0;
     if (active && !hit) {
-        bool inside = has_stencil != 0 && (stencil[clamp(pixel, 0, hi)].g & stencil_bits) != 0;
         float4 seen_sky = asfloat(sky.Load4(0));
         float inv_k = asfloat(k_now.Load(4));
         bool sky_ok = seen_sky.w > 0 && all(seen_sky.rgb == seen_sky.rgb) && inv_k > 0 && inv_k < 1e20;
         float3 sky_mean = sky_ok ? seen_sky.rgb * inv_k : 0;
-        if (inside && sky_crossed && have_history != 0) {
+        if (exited) {
             // Out through a window or a door to the sky seen there: daylight comes in.
-            light = history[min(sky_at / 2, int2(hsize) - 1)].rgb * scale;
+            light = daylight;
         } else if (inside) {
             light = hit_mean;
         } else if (dir.z > -0.05) {
@@ -657,6 +684,22 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     }
 }
 ";
+
+/// Whether a probe ray over an opening in the picture leaves through it only once it is as deep as
+/// the opening's frame (on; `LARP_PROBE_EXIT_FRAME=0` leaves it out). Otherwise a ray passing in front
+/// of a gap in curtains took the daylight beyond it, and the room showed white spots.
+fn exit_frame() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PROBE_EXIT_FRAME").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Whether rays that leave through an opening are held to 8 x the geometric mean of the probe's
+/// rays, as bright hits are (on; `LARP_PROBE_EXIT_CAP=0` leaves it out): a probe that caught an
+/// opening with a few rays only took its full daylight on them, a spot on the wall.
+fn exit_cap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PROBE_EXIT_CAP").is_ok_and(|v| v.trim() == "0"))
+}
 
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
@@ -974,8 +1017,8 @@ fn traced_pass(
         history_w,
         history_h,
         INTERIOR_BITS,
-        0,
-        0,
+        u32::from(exit_frame()),
+        u32::from(exit_cap()),
         0,
     ];
     // SAFETY: our live buffer.
