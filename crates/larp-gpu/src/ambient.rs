@@ -1108,7 +1108,8 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: 
         }
         // The screen probes' traced light takes the fill's place (`crate::screenprobes`); the mean and the cells
         // above stay, the holds read them.
-        if !crate::screenprobes::lights() {
+        // (Nor with the indirect light stand-in on, `crate::standin`, which lights what the fill would.)
+        if !crate::screenprobes::lights() && !crate::standin::on() {
             list7.Barrier(&[group(&between)]);
             l.SetPipelineState(&pass.pipeline);
             // (the eighth constant is the cells' cap until here, the fill's share of the sky from here)

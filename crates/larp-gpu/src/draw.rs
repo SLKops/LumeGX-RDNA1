@@ -4927,6 +4927,13 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        // Textures a program reads as neighbours and may not write, cleared first (`crate::blackout`).
+        if let Some(s) = p.stages.first()
+            && crate::blackout::clears_before_run(&s.shader.hash)
+        {
+            let shader = s.shader.clone();
+            self.clear_before_run(list, &shader);
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -4993,6 +5000,255 @@ impl State {
         if let Some(stage) = p.stages.first() {
             crate::ambient::dispatched(list, self, &stage.shader.hash);
         }
+        // The indirect light stand-in behind the programs it follows (`crate::standin`).
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.standin)
+            && crate::standin::on()
+            && self.standin(list, p, role)
+        {
+            // (The stand-in bound its own compute root and pipeline.)
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
+    }
+
+    /// The host list given the title's heaps, if it has others (or none):
+    /// before anything that names a slot of them on the GPU.
+    fn heaps_on(&mut self, list: &HostList) {
+        if self.host_heaps == self.heaps {
+            return;
+        }
+        let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+        let mut n = 0usize;
+        for &h in &self.heaps {
+            if h != 0
+                && let Some(host_heap) = crate::descriptor::heap(h as This).host()
+            {
+                list.keep(&host_heap.heap);
+                if n < heaps.len() {
+                    heaps[n] = Some(host_heap.heap.clone());
+                    n += 1;
+                }
+            }
+        }
+        // SAFETY: an open list and shader-visible heaps.
+        unsafe { list.list.SetDescriptorHeaps(&heaps[..n]) };
+        self.host_heaps = self.heaps;
+        self.host_roots = [0; 2];
+    }
+
+    /// Before a dispatch of `shader` that runs: the textures of its tables'
+    /// unordered views [`crate::blackout::before_run`] names, cleared to
+    /// zero, the dispatch ordered after the clears.
+    fn clear_before_run(&mut self, list: &HostList, shader: &crate::pipeline::Shader) {
+        let hash = shader.hash.clone();
+        let pick = |slot: u8, offset: u32| {
+            crate::blackout::before_run(&hash, slot, offset).then_some(crate::blackout::Fill::Zero)
+        };
+        self.clear_views(list, shader, &pick, true);
+    }
+
+    /// The textures of `shader`'s tables' unordered views that `pick` gives
+    /// a fill, cleared with it; with `ordered`, a barrier after the clears
+    /// so the next use of each comes after them.
+    fn clear_views(
+        &mut self,
+        list: &HostList,
+        shader: &crate::pipeline::Shader,
+        pick: &dyn Fn(u8, u32) -> Option<crate::blackout::Fill>,
+        ordered: bool,
+    ) {
+        let Some(t) = shader.translated() else {
+            once!(hash = %shader.hash, "dropped passes: a refused program without a translation, its textures left");
+            return;
+        };
+        if self.heaps[0] == 0 {
+            return;
+        }
+        let title_heap = crate::descriptor::heap(self.heaps[0] as This);
+        let Some(heap) = title_heap.host() else {
+            return;
+        };
+        let mut textures: Vec<(This, std::sync::Arc<crate::resource::HostTexture>, D3D12_UNORDERED_ACCESS_VIEW_DESC, crate::blackout::Fill)> =
+            Vec::new();
+        // (Diagnostics for the log: views named, and of those not textures
+        // a clear reaches.)
+        let (mut named, mut other) = (0u32, 0u32);
+        for u in t.used.iter().filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table) {
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
+                continue;
+            };
+            let Some(View::Unordered(resource, ..)) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+            else {
+                continue;
+            };
+            let Some(copy) = crate::resource::host_copy(resource as This) else {
+                continue;
+            };
+            if textures.iter().any(|(_, c, ..)| std::sync::Arc::ptr_eq(c, &copy)) {
+                continue;
+            }
+            let Some(fill) = pick(u.slot, u.table_offset_dwords) else {
+                continue;
+            };
+            named += 1;
+            match crate::blackout::view_of(&copy.texture) {
+                Some(desc) if crate::blackout::writes(fill, &desc) => textures.push((resource as This, copy, desc, fill)),
+                Some(_) => {}
+                None => other += 1,
+            }
+        }
+        if textures.is_empty() {
+            once!(hash = %shader.hash, named, other, "dropped passes: a refused program with no textures to clear");
+            return;
+        }
+        let n = textures.len() as u32;
+        let Some(first) = heap.dynamic(n) else {
+            once!("dropped passes: no free slots to clear their textures");
+            return;
+        };
+        self.dynamic.push((std::ptr::from_ref(title_heap) as usize, first, n));
+        let fills = || textures.iter().map(|(_, _, d, f)| (d.Format.0, *f)).collect::<Vec<_>>();
+        if ordered {
+            once!(hash = %shader.hash, textures = n, fills = ?fills(), "a program's textures cleared before it runs (format, fill)");
+        } else {
+            once!(
+                hash = %shader.hash,
+                textures = n,
+                fills = ?fills(),
+                named,
+                "dropped passes: a refused program's textures cleared (format, fill)"
+            );
+        }
+        // (As a bind does: a pass of larp's own may have left the list with
+        // its heaps, which the state no longer tells.)
+        if list.pass_state_left() {
+            self.set_again(list);
+        }
+        self.heaps_on(list);
+        for (i, (resource, copy, desc, fill)) in textures.iter().enumerate() {
+            let index = first + i as u32;
+            // (Noted as a write of the list's, as a dispatch's unordered views
+            // are: the list holds the texture until it ran, and orders it.)
+            list.uses(*resource, copy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32);
+            heap.unordered_view_at(index, &copy.texture, desc);
+            crate::blackout::clear(&list.list, heap.gpu_handle(index), &copy.texture, desc, *fill);
+        }
+        if ordered {
+            let barriers: Vec<D3D12_RESOURCE_BARRIER> = textures
+                .iter()
+                .map(|(_, copy, ..)| D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            // SAFETY: a copy of the pointer, the texture held by `copy`.
+                            pResource: unsafe { std::mem::transmute_copy(&copy.texture) },
+                        }),
+                    },
+                })
+                .collect();
+            // SAFETY: an open list; live textures.
+            unsafe { list.list.ResourceBarrier(&barriers) };
+        }
+        if textures.iter().any(|(.., f)| matches!(f, crate::blackout::Fill::One(_))) {
+            // (A first-channel pass may have bound its own compute root and
+            // pipeline.)
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
+    }
+
+    /// The stand-in for the indirect light after a dispatch of `p`
+    /// (`crate::standin`, ported from VIctory-RDNA1-Hybrid). Whether it
+    /// recorded anything.
+    fn standin(&mut self, list: &HostList, p: &HostPipeline, role: crate::standin::Role) -> bool {
+        use crate::standin::{AIR, DEPTH, LIGHT, RADIANCE, Role, Views};
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_UINT};
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return false;
+        };
+        if self.heaps[0] == 0 {
+            return false;
+        }
+        let title_heap = crate::descriptor::heap(self.heaps[0] as This);
+        let Some(heap) = title_heap.host() else {
+            return false;
+        };
+        // The texture behind a table entry the program uses, as the title's
+        // record names it now. Its views are made again in slots of larp's
+        // own below: the title's slots in the host heap may be left for
+        // later, null, or made otherwise (a buffer view, another format),
+        // and a pass of larp's reading one of those hangs the GPU.
+        let entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
+            t.used.iter().find(|u| {
+                u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+            })?;
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return None;
+            };
+            let resource = match crate::descriptor::view(table + u64::from(offset) * 4)? {
+                View::Shader(r, _) | View::Unordered(r, ..) => r,
+                _ => return None,
+            };
+            crate::resource::host_copy(resource as This).map(|c| c.texture.clone())
+        };
+        let at = match role {
+            Role::Resolve => LIGHT,
+            Role::Radiance => RADIANCE,
+            Role::Air => AIR,
+        };
+        let image = entry(ResourceType::Uav, at);
+        let depth = match role {
+            Role::Resolve => entry(ResourceType::Srv, DEPTH).map(Some),
+            Role::Radiance | Role::Air => Some(None),
+        };
+        let (Some(image), Some(depth)) = (image, depth) else {
+            once!(?role, "no stand-in for the indirect light: other tables");
+            return false;
+        };
+        // SAFETY: live resources.
+        let of = unsafe { image.GetDesc() };
+        // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
+        let (formats, view): (&[i32], DXGI_FORMAT) = match role {
+            Role::Resolve => (&[42, 39], DXGI_FORMAT_R32_UINT),
+            Role::Radiance | Role::Air => (&[26], DXGI_FORMAT_R11G11B10_FLOAT),
+        };
+        let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        let sized = depth.as_ref().is_none_or(|d| {
+            // SAFETY: a live resource.
+            let seen = unsafe { d.GetDesc() };
+            (seen.Width, seen.Height) == (of.Width, of.Height)
+        });
+        if !formats.contains(&of.Format.0) || !sized || volume != (role == Role::Air) {
+            once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
+            return false;
+        }
+        let Some(first) = heap.dynamic(2) else {
+            once!(?role, "no stand-in for the indirect light: no free slots");
+            return false;
+        };
+        self.dynamic.push((std::ptr::from_ref(title_heap) as usize, first, 2));
+        let made = match &depth {
+            Some(d) => heap.texture_view_at(first, d, false, DXGI_FORMAT::default()),
+            None => {
+                heap.null_texture_view_at(first);
+                true
+            }
+        };
+        if !made || !heap.texture_view_at(first + 1, &image, true, view) {
+            once!(?role, "no stand-in for the indirect light: no views of its images");
+            return false;
+        }
+        crate::standin::after(
+            list,
+            role,
+            &Views {
+                image: heap.gpu_handle(first + 1),
+                depth: heap.gpu_handle(first),
+                size: [of.Width as u32, of.Height],
+                slices: u32::from(of.DepthOrArraySize),
+            },
+        )
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of

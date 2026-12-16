@@ -5,6 +5,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- **Indirect light stand-in** (15/12/2026): on a host without ray tracing the light the screen probes would have bounced into rooms is estimated from the frame and written behind `CS_ScreenProbes_TemporalResolve` (`crates/larp-gpu/src/standin.rs`, cherry-picked from icy's own build for the RX 5700 XT; `docs/indirect-lighting.md`). With it on, the exposure ceiling is off unless asked for and the ambient fill is not drawn (its measures and the holds stay). `LARP_AMBIENT=0` turns it off and gives the lighting as it was. RX 5700 XT, Series X profile at 1440p: bedroom 09:08, terrace 13:00, 18:30 and 22:00 lit, at this branch's frame times (35 to 49 ms).
+- **Water reflection colour cleared before its sky pass** (15/12/2026): on a host without ray tracing the texels `8673201660135e58` does not write are cleared first, so the water's temporal resolve reads no stale memory there (`crates/larp-gpu/src/blackout.rs`; `LARP_CLEAR_BEFORE_RUN=0` leaves them).
+
 ## [1.0.8] - 2026-12-15
 
 Stable release of the 1.0.8 betas with SonicRaT's RX 5700 XT work (LumeGX-RDNA1 #45).

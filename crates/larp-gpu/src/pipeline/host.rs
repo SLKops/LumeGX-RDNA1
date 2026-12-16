@@ -626,6 +626,7 @@ fn own_pixel(dxil: &[u8]) -> Arc<Shader> {
         // (not a program's hash: nothing is found by it)
         hash: format!("own-{:02x}{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2], digest[3]),
         container: Vec::new(),
+        standin: None,
         translated: std::sync::OnceLock::from(Some(translated())),
         quad: std::sync::OnceLock::from(Some(translated())),
     })
@@ -748,6 +749,7 @@ impl HostPipeline {
             // (not a program's hash: nothing is found by it)
             hash: if indexed { format!("{}-records-indexed", ms.hash) } else { format!("{}-records", ms.hash) },
             container: Vec::new(),
+            standin: None,
             translated: std::sync::OnceLock::from(Some(Translated {
                 host: vs,
                 used: Vec::new(),
