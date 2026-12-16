@@ -413,6 +413,34 @@ pub(crate) fn twin_keep() -> bool {
     *ON.get_or_init(|| !std::env::var("LARP_TWIN_KEEP").is_ok_and(|v| v.trim() == "0"))
 }
 
+/// `LARP_TWIN_LATE=1`: a copy of a colour twin back into its depth texture
+/// (one plane, whole) is left for the first later command that names the
+/// texture, and left out where that naming ends what the texture holds
+/// (`crate::host` `LateBack`). On by default (`LARP_TWIN_LATE=0`: off). Off in diagnostics builds that
+/// capture (`LARP_CAPTURE`): the dumps read textures with no list naming
+/// them.
+pub(crate) fn twin_late() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = !std::env::var("LARP_TWIN_LATE").is_ok_and(|v| v.trim() == "0");
+        #[cfg(feature = "diagnostics")]
+        let asked = asked && crate::capture::folder().is_none();
+        if asked {
+            tracing::info!(
+                "depth twins: copies of colour twins back into their depth textures wait for the first command that \
+                 names the texture, and are left out where that ends what it holds (LARP_TWIN_LATE)"
+            );
+        }
+        asked
+    })
+}
+
+/// Since the last frame-rate line (`LARP_TWIN_LATE`): copies of twins
+/// back into depth textures left for later; of those (and of earlier
+/// ones), made later; and left out.
+pub(crate) static TWINS_LATE: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// Copies between depth textures and their colour twins, and depth plane
 /// passes, left out by `LARP_TWIN_KEEP` since the last frame-rate line.
 pub(crate) static TWINS_KEPT: [std::sync::atomic::AtomicU64; 2] =

@@ -601,8 +601,9 @@ pub(crate) struct Read {
     /// `copies`, its twin and the entry's subresource range. The twin is
     /// given what the depth texture holds behind the first kind, the depth
     /// texture what the twin holds ahead of the second (not where the
-    /// other layout is UNDEFINED: nothing is held).
-    twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
+    /// other layout is UNDEFINED: nothing is held). Last, the host layout
+    /// the entry leaves the depth texture in.
+    twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6], u32)>,
     /// Depth textures with twins (places in `copies`) an entry discards or
     /// takes from or to UNDEFINED: their twins are no longer known to hold
     /// what they do (`crate::host::HostList::twin_forget`).
@@ -841,9 +842,9 @@ impl Read {
                 self.forget.push(at);
             }
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((true, at, twin, r.sub));
+                self.twins.push((true, at, twin, r.sub, after.0));
             } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((false, at, twin, r.sub));
+                self.twins.push((false, at, twin, r.sub, after.0));
             }
         }
         if let Some(method) = plan_zero(r, &copy.texture, self.direct, self.compute) {
@@ -1124,13 +1125,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         #[cfg(feature = "diagnostics")]
         stated(list, read);
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+            let discard = ends_contents(texture.sub, texture.layout, texture.flags);
+            list.stated(&read.copies[at], texture.sub, texture.layout[1], says, discard);
         }
         for at in &read.forget {
             list.twin_forget(Some(&read.copies[*at]));
         }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub);
+        for (_, at, twin, sub, layout) in read.twins.iter().filter(|t| !t.0) {
+            list.twin_out(&read.copies[*at], twin, *sub, *layout);
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             if !read.kept.is_empty() {
@@ -1146,7 +1148,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
+        for (_, at, twin, sub, _) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
         }
         // (The list holds the textures from here: `HostList::stated`.)
@@ -1156,6 +1158,26 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.forget.clear();
         read.orders_indirect
     })
+}
+
+/// Whether a texture entry with range `sub`, host layouts `layout` and
+/// flags `flags` ends what the whole texture holds: from or to UNDEFINED,
+/// or with the discard flag (`crate::host` `LateBack`).
+fn ends_contents(sub: [u32; 6], layout: [u32; 2], flags: u32) -> bool {
+    sub == WHOLE && (layout[0] == LAYOUT_UNDEFINED || layout[1] == LAYOUT_UNDEFINED || flags & 1 != 0)
+}
+
+#[cfg(test)]
+#[test]
+fn whole_undefined_or_discard_ends_contents() {
+    let u = LAYOUT_UNDEFINED;
+    assert!(ends_contents(WHOLE, [LAYOUT_DEPTH_STENCIL_WRITE, u], 0));
+    assert!(ends_contents(WHOLE, [u, LAYOUT_UNORDERED_ACCESS], 1));
+    assert!(ends_contents(WHOLE, [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE], 1));
+    assert!(!ends_contents(WHOLE, [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE], 0));
+    assert!(!ends_contents(WHOLE, [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_GENERIC_READ], 0));
+    // A range ends what that range holds only.
+    assert!(!ends_contents([0, 1, 0, 1, 0, 1], [LAYOUT_DEPTH_STENCIL_WRITE, u], 0));
 }
 
 const SYNC_RENDER_TARGET: u32 = 0x40;
