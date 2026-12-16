@@ -5403,6 +5403,52 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// The level a sample by `sampler` at level `lod` reads, where the sampler is an immediate
+    /// one that points at a single texel (point minification, magnification and mip filters, no
+    /// reduction) and the level is a whole constant: the samples `point_rounded` moves.
+    fn point_level(&self, sampler: &Source, lod: V) -> Option<u32> {
+        let Source::Constant(words) = sampler else {
+            return None;
+        };
+        let words: [u32; 4] = words.get(..4)?.try_into().ok()?;
+        let point = super::sampler::StaticSampler::from_words(words).filter == 0;
+        // Mip filter point (without one the base level is read, whatever the level asked).
+        let mip_point = words[2] >> 26 & 3 == 1;
+        let lod = self.s.m.f32_value(lod)?;
+        (point && mip_point && lod >= 0.0 && lod.fract() == 0.0 && lod <= 15.0).then_some(lod as u32)
+    }
+
+    /// Normalized 2D coordinates `cs` of a point sample of view `h` at `level` moved by 1/512 of a
+    /// texel of the level read (the last one where the view has fewer), each axis on its own. A
+    /// coordinate meant for a texel's edge, an integer times the reciprocal of the level's size,
+    /// can land a few ulps short of it; the sample then reads the texel before. A 512th of a texel
+    /// is far above that error and far below the half texel that would reach a neighbour.
+    fn point_rounded(&mut self, h: V, level: u32, cs: &[V]) -> [V; 2] {
+        let c = self.cur;
+        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let zero = self.s.m.i32(0);
+        let d0 = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, zero]);
+        let levels = self.s.m.extract(c, d0, 3);
+        let one = self.s.m.i32(1);
+        let last = self.s.m.bin(c, Bin::Sub, levels, one);
+        let at = self.s.m.i32(level);
+        // UMin
+        let mip = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[at, last]);
+        let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+        let parts = self.s.m.f32(512f32.to_bits());
+        let unit = self.s.m.f32(1f32.to_bits());
+        let mut out = [cs[0], cs[1]];
+        for (k, slot) in out.iter_mut().enumerate() {
+            let n = self.s.m.extract(c, d, k as u32);
+            let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+            let n = self.s.m.bin(c, Bin::Mul, n, parts);
+            let step = self.s.m.bin(c, Bin::SDiv, unit, n);
+            *slot = self.s.m.bin(c, Bin::Add, *slot, step);
+        }
+        out
+    }
+
     fn binary(&mut self, op: u32, a: V, b: V) -> V {
         self.s.op(
             self.cur,
@@ -14394,6 +14440,17 @@ impl<'a> Lower<'a> {
                     } else {
                         self.s.m.f32(0)
                     };
+                    if super::by_hash::point_rounded_of(super::by_hash::current_hash())
+                        && kind == 2
+                        && !*unorm
+                        && !*a16
+                        && shs.len() == 1
+                    {
+                        if let Some(level) = self.point_level(ss, lod) {
+                            let moved = self.point_rounded(h, level, &args[2..4]);
+                            args[2..4].copy_from_slice(&moved);
+                        }
+                    }
                     args.extend(&os);
                     args.push(lod);
                     Some(("sampleLevel.f32", 62))
