@@ -3,7 +3,21 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [1.0.8+community] - 2026-12-17
+
+Community build / test fixes on 1.0.8: the lighting patch, SonicRaT's RX 5700 XT beta work (rdna-beta1), and a fix for
+turning ray tracing off on cards that have it. Not an official LumeGX release.
+
+### Known issues
+- **Lamp shadows flash black** without ray tracing: for a frame, the area a lamp lights can go dark in the shape of a
+  shadow, more often the longer you stay in one room. Present in 1.0.8; this build makes it rarer, not gone.
+- **Wet ground looks black and blocky** without ray tracing (puddles, damp patches). Present in 1.0.8.
+
+### Fixed
+- **`LARP_RAY_QUERIES=0` turns ray tracing fully off** (17/12/2026): on a card with ray tracing the switch made every
+  ray miss but the structures were still built each frame (their memory and time). None are built now. Useful on
+  low-memory cards with ray tracing such as an RX 6500 XT 4 GB; it changes nothing on a card without ray tracing.
+
 
 ### Changed
 - **Exposure ceiling kept with the stand-in** (17/12/2026): the 3 EV ceiling (`LARP_EXPOSURE_CEILING`) no longer steps back while the indirect light stand-in is on. Without it daylit rooms ran 3 to 6 EV: sun patches blew out flat white and a veil hung toward the windows. `LARP_EXPOSURE_CEILING=off` gives the earlier behaviour.
