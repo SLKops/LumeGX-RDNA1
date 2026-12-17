@@ -232,6 +232,15 @@ fn make_ready() -> Option<Ready> {
     let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
     TIER.store(tier as u64, Ordering::Relaxed);
     tracing::info!(tier = format_args!("{}.{}", tier / 10, tier % 10), "host ray tracing: the device's ray-tracing tier");
+    // LARP_RAY_QUERIES=0 makes every ray query of the title's programs a miss
+    // (`larp_shader::emit`): nothing would read the structures, so none are
+    // built. Without this a card with ray tracing went on building them every
+    // frame for programs that no longer trace (its memory and time, and the
+    // panel's RT row on), as a card without ray tracing never does.
+    if std::env::var("LARP_RAY_QUERIES").is_ok_and(|v| v.trim() == "0") {
+        tracing::info!("host ray tracing: off (LARP_RAY_QUERIES=0), no structures are built");
+        return None;
+    }
     if tier < D3D12_RAYTRACING_TIER_1_1.0 {
         tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
         return None;
