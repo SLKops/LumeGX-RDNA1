@@ -56,6 +56,8 @@ pub mod mips;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
+/// Diagnostics: the title's choice of the local lights given a shadow slot, and its cap.
+pub mod shadowslots;
 /// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
 mod shows;
 /// Diagnostics: the slots a material's texture-index table names, by what each names.

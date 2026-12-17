@@ -2304,6 +2304,10 @@ pub(crate) struct HostList {
     /// of the list (`LARP_TWIN_KEEP`, [`TwinKept`]); `has_twin_kept`: any.
     twin_kept: Mutex<Vec<TwinKept>>,
     has_twin_kept: std::sync::atomic::AtomicBool,
+    /// Copies of colour twins back into their depth textures left for
+    /// later (`LARP_TWIN_LATE`, [`LateBack`]); `has_late`: any.
+    late: Mutex<Vec<LateBack>>,
+    has_late: std::sync::atomic::AtomicBool,
     /// The pass that draws a depth plane's twin into the plane was
     /// recorded and left the list with its own heap, graphics root
     /// signature, pipeline, target, viewport, scissor and topology
@@ -2326,12 +2330,17 @@ pub(crate) struct HostList {
     /// this list ends, copying the textures read through readback buffers
     /// that it wrote, made when it is first needed.
     behind: OnceLock<Option<ID3D12GraphicsCommandList>>,
-    /// The leases of the allocators the list, its prelude and its list
-    /// behind were last recorded from ([`LEASE_LIST`], [`LEASE_PRELUDE`],
-    /// [`LEASE_BEHIND`]), held until that recording is done with: the list
-    /// is opened again, given back ([`HostList::release`]) or dropped. The
-    /// list's is `None` once given back: it holds nothing to run then.
-    leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
+    /// `LARP_TWIN_LATE`: the list that runs just before this one with the
+    /// copies of twins into depth textures that this list is the first to
+    /// need ([`HostList::late_before`]), made when first needed.
+    late_side: OnceLock<Option<ID3D12GraphicsCommandList>>,
+    /// The leases of the allocators the list, its prelude, its list
+    /// behind and its late copies were last recorded from ([`LEASE_LIST`],
+    /// [`LEASE_PRELUDE`], [`LEASE_BEHIND`], [`LEASE_LATE`]), held until
+    /// that recording is done with: the list is opened again, given back
+    /// ([`HostList::release`]) or dropped. The list's is `None` once given
+    /// back: it holds nothing to run then.
+    leases: Mutex<[Option<crate::allocators::Lease>; 4]>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: Mutex<std::collections::BTreeSet<String>>,
     /// The work its indirect executions may still do (`indirect`): a
@@ -2408,6 +2417,7 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 const LEASE_LIST: usize = 0;
 const LEASE_PRELUDE: usize = 1;
 const LEASE_BEHIND: usize = 2;
+const LEASE_LATE: usize = 3;
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
 #[cfg(feature = "diagnostics")]
@@ -2460,11 +2470,16 @@ struct Named {
     /// A command of the list writes it, or a barrier of the title's in the
     /// list takes it to a layout the title writes it in.
     write: bool,
+    /// The list's first naming of it is a barrier entry of the whole
+    /// texture that ends what it holds: from or to UNDEFINED, or with the
+    /// discard flag ([`HostList::stated`]). What the commands before wrote
+    /// to it is read by nothing after.
+    discarded_first: bool,
 }
 
 impl Named {
     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
-        Named { _copy: copy.clone(), last: 0, seen: 0, write: false }
+        Named { _copy: copy.clone(), last: 0, seen: 0, write: false, discarded_first: false }
     }
 }
 
@@ -2501,6 +2516,78 @@ impl TwinKept {
 
 const TWIN_COLOUR: u8 = 1;
 const TWIN_PLANE: u8 = 2;
+
+/// `LARP_TWIN_LATE`: a copy of a colour twin back into its depth texture
+/// (one plane, whole, by `CopyResource`) that the list left out where the
+/// title's entry took the texture out of unordered access
+/// ([`HostList::twin_late`]). It is made before the first later command
+/// that names the texture, in this list ([`HostList::late_named`]) or,
+/// once the list is submitted, in a list of the layer's ahead of the
+/// first list submitted after it that names the texture
+/// ([`HostList::late_before`]); it is never made if that first naming
+/// ends what the texture holds (an entry of the whole texture from or to
+/// UNDEFINED, or with the discard flag).
+///
+/// Why that is enough: shaders write a twin only through unordered views
+/// of its depth texture, in a layout the title's barriers name the texture
+/// into; the texture is read only by commands that name it (a depth bind,
+/// a copy, a view bound for a draw, `HostList::uses`) or in a layout a
+/// barrier of the title's names it into (`HostList::stated`). A texture
+/// that shares memory in the title's alias pool with another is put back to
+/// UNDEFINED by the barrier that takes the other into use
+/// (`crate::poolheap`), which names it. Depth textures have no readback
+/// buffer (`crate::copyback::buffers::texture_buffer`).
+struct LateBack {
+    depth: std::sync::Arc<crate::resource::HostTexture>,
+    twin: std::sync::Arc<crate::resource::Twin>,
+    /// The host layout the title's entry left the texture in.
+    layout: u32,
+}
+
+/// The [`LateBack`] copies of the lists submitted that no list submitted since
+/// named the texture of, with the host queue of the list that left each
+/// out. Taken under the submission lock (`Host::submit`).
+static LATE_PENDING: Mutex<Vec<(LateBack, usize)>> = Mutex::new(Vec::new());
+/// True when [`LATE_PENDING`] may be non-empty.
+static LATE_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What a submitted list's first naming of a depth texture with a
+/// pending [`LateBack`] copy does with it: the copy is made ahead of the list,
+/// left out (the naming ends what the texture holds), or neither (the
+/// list does not name it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LateFate {
+    Make,
+    LeaveOut,
+    Keep,
+}
+
+/// [`LateFate`] of a pending copy left out on host queue `from`, for a list
+/// on queue `queue` whose first naming of the texture is `first` (`None`:
+/// no naming; `Some(true)`: one that ends what it holds). The copy is left
+/// out only on the queue that left it out: the order between the queues is
+/// the title's fences', which a submission does not show.
+fn late_fate(first: Option<bool>, from: usize, queue: usize) -> LateFate {
+    match first {
+        None => LateFate::Keep,
+        Some(true) if from == queue => LateFate::LeaveOut,
+        Some(_) => LateFate::Make,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn late_copies_wait_for_their_first_reader() {
+    // Not named: still pending.
+    assert_eq!(late_fate(None, 0, 0), LateFate::Keep);
+    assert_eq!(late_fate(None, 0, 1), LateFate::Keep);
+    // Named first by an entry that ends what it holds, on the same queue.
+    assert_eq!(late_fate(Some(true), 0, 0), LateFate::LeaveOut);
+    // Named first by anything else, or from the other queue: made.
+    assert_eq!(late_fate(Some(false), 0, 0), LateFate::Make);
+    assert_eq!(late_fate(Some(true), 0, 1), LateFate::Make);
+    assert_eq!(late_fate(Some(false), 1, 0), LateFate::Make);
+}
 
 #[cfg(test)]
 #[test]
@@ -6728,13 +6815,16 @@ impl Host {
                 twins: Mutex::default(),
                 twin_kept: Mutex::default(),
                 has_twin_kept: std::sync::atomic::AtomicBool::new(false),
+                late: Mutex::default(),
+                has_late: std::sync::atomic::AtomicBool::new(false),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 heaps_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
                 behind: OnceLock::new(),
-                leases: Mutex::new([lease, None, None]),
+                late_side: OnceLock::new(),
+                leases: Mutex::new([lease, None, None, None]),
                 pipelines: Mutex::default(),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
@@ -9883,10 +9973,17 @@ impl Host {
                 crate::cardzones::discard(list);
                 crate::hudless::submitted(list.take_hudless());
             } else {
+                // Copies into depth textures earlier lists left for
+                // later that this one is the first to need
+                // (`LARP_TWIN_LATE`), from the layouts those lists left.
+                if let Some(late) = list.late_before(queue) {
+                    lists.push(Some(late));
+                }
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
                 lists.push(list.list.cast().ok());
+                list.late_after(queue);
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
@@ -10683,7 +10780,7 @@ impl HostList {
     /// ([`HostList::released`]) until it is opened again.
     pub(crate) fn release(&self) {
         self.clear();
-        *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
+        *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None, None];
     }
 
     /// Whether the list was given back ([`HostList::release`]) and not
@@ -10742,6 +10839,8 @@ impl HostList {
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twin_forget(None);
+        self.late.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.has_late.store(false, Ordering::Relaxed);
         self.pass_state.store(false, Ordering::Relaxed);
         self.heaps_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -10786,6 +10885,9 @@ impl HostList {
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
         const DEPTH_STENCIL_FLAG: u32 = 0x2;
+        if self.has_late.load(Ordering::Relaxed) {
+            self.late_named(copy, false);
+        }
         if wanted & WRITE_STATES != 0
             && self.has_twin_kept.load(Ordering::Relaxed)
             && copy.flags() & DEPTH_STENCIL_FLAG != 0
@@ -10872,10 +10974,25 @@ impl HostList {
     /// submission ([`HostList::layouts_submitted`]); the list names the
     /// texture for the order between the host queues ([`Touch`]), as
     /// written where the entry says so.
-    pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
+    /// `discard`: the entry is of the whole texture and ends what it holds
+    /// ([`Named::discarded_first`]).
+    pub(crate) fn stated(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        sub: [u32; 6],
+        layout: u32,
+        written: bool,
+        discard: bool,
+    ) {
+        if self.has_late.load(Ordering::Relaxed) {
+            self.late_named(copy, discard);
+        }
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
+            named
+                .entry(std::sync::Arc::as_ptr(copy) as usize)
+                .or_insert_with(|| Named { discarded_first: discard, ..Named::of(copy) })
+                .write |= written;
         }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
     }
@@ -11152,6 +11269,208 @@ impl HostList {
         }
     }
 
+    /// `LARP_TWIN_LATE`, ahead of a barrier of the title's out of unordered
+    /// access whose copy back is to be made: whether it is left for later
+    /// ([`LateBack`]): a whole texture of one plane, its colour twin copied by
+    /// `CopyResource`, left in a defined layout.
+    fn twin_late(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        twin: &std::sync::Arc<crate::resource::Twin>,
+        sub: [u32; 6],
+        layout: u32,
+    ) -> bool {
+        if !crate::resource::twin_late()
+            || sub != crate::barriers::WHOLE
+            || twin.through.is_some()
+            || twin.plane.is_some()
+            || layout == crate::barriers::LAYOUT_UNDEFINED
+        {
+            return false;
+        }
+        self.holds_twin(twin);
+        {
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+        }
+        let mut late = self.late.lock().unwrap_or_else(|e| e.into_inner());
+        late.retain(|l| !std::sync::Arc::ptr_eq(&l.depth, depth));
+        late.push(LateBack { depth: depth.clone(), twin: twin.clone(), layout });
+        self.has_late.store(true, Ordering::Relaxed);
+        crate::resource::TWINS_LATE[0].fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// `LARP_TWIN_LATE`: a command or barrier entry about to be recorded
+    /// names texture `copy`. A copy into it this list left for later is
+    /// made here, ahead of it; or left out where the entry ends what the
+    /// texture holds (`discard`).
+    fn late_named(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, discard: bool) {
+        let taken = {
+            let mut late = self.late.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(at) = late.iter().position(|l| std::sync::Arc::ptr_eq(&l.depth, copy)) else { return };
+            let taken = late.swap_remove(at);
+            if late.is_empty() {
+                self.has_late.store(false, Ordering::Relaxed);
+            }
+            taken
+        };
+        if discard {
+            crate::resource::TWINS_LATE[2].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.late_inline(&taken);
+    }
+
+    /// `LARP_TWIN_LATE`, ahead of a legacy aliasing barrier of the title's:
+    /// every copy this list left for later is made.
+    pub(crate) fn late_all(&self) {
+        if !self.has_late.load(Ordering::Relaxed) {
+            return;
+        }
+        let taken = std::mem::take(&mut *self.late.lock().unwrap_or_else(|e| e.into_inner()));
+        self.has_late.store(false, Ordering::Relaxed);
+        for l in &taken {
+            self.late_inline(l);
+        }
+    }
+
+    /// Records the [`LateBack`] copy `l` into this list at this point: the
+    /// texture from the layout the title's entry left it in to the copy's
+    /// and back.
+    fn late_inline(&self, l: &LateBack) {
+        const UNORDERED_ACCESS: u32 = 0x8;
+        const COPY_SOURCE: u32 = 0x800;
+        let [there, back] =
+            crate::barriers::around(&l.depth.texture, crate::barriers::WHOLE, l.layout, crate::barriers::ACCESS_COPY_DEST);
+        crate::cardzones::own(self, "layer: depth textures and their twins");
+        crate::barriers::record_textures(&self.list, &[there]);
+        self.own_use(&l.twin.colour, COPY_SOURCE);
+        record_twin_copy(&self.list, &l.depth, &l.twin, crate::barriers::WHOLE, false);
+        self.own_use(&l.twin.colour, UNORDERED_ACCESS);
+        crate::barriers::record_textures(&self.list, &[back]);
+        self.uses_changed.fetch_add(1, Ordering::Relaxed);
+        crate::resource::TWINS_LATE[1].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `LARP_TWIN_LATE`, at this list's submission on host queue `queue`,
+    /// under the submission lock, before its layouts are applied: of the
+    /// copies left for later by the lists submitted before it, those of
+    /// textures this list names, each made in a list of the layer's that
+    /// runs just before this one, or left out where the list's first
+    /// naming ends what the texture holds ([`late_fate`]). A pending copy
+    /// whose texture nothing else holds any more (the title released it
+    /// and no list names it) goes.
+    fn late_before(&self, queue: usize) -> Option<ID3D12CommandList> {
+        if !LATE_ANY.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut make: Vec<LateBack> = Vec::new();
+        {
+            let mut pending = LATE_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            let mut i = 0;
+            while i < pending.len() {
+                let (l, from) = &pending[i];
+                if std::sync::Arc::strong_count(&l.depth) == 1 {
+                    drop(pending.swap_remove(i));
+                    continue;
+                }
+                let first = named.get(&(std::sync::Arc::as_ptr(&l.depth) as usize)).map(|n| n.discarded_first);
+                match late_fate(first, *from, queue) {
+                    LateFate::Keep => i += 1,
+                    LateFate::LeaveOut => {
+                        crate::resource::TWINS_LATE[2].fetch_add(1, Ordering::Relaxed);
+                        drop(pending.swap_remove(i));
+                    }
+                    LateFate::Make => {
+                        let (l, _) = pending.swap_remove(i);
+                        // The layer's copy writes the texture ahead of this
+                        // list: the list names it as written for the order
+                        // between the host queues ([`Touch`]).
+                        if let Some(n) = named.get_mut(&(std::sync::Arc::as_ptr(&l.depth) as usize)) {
+                            n.write = true;
+                        }
+                        make.push(l);
+                    }
+                }
+            }
+            if pending.is_empty() {
+                LATE_ANY.store(false, Ordering::Relaxed);
+            }
+        }
+        if make.is_empty() {
+            return None;
+        }
+        const UNORDERED_ACCESS: u32 = 0x8;
+        const COPY_SOURCE: u32 = 0x800;
+        for l in &make {
+            self.holds_twin(&l.twin);
+        }
+        let Some(list) = self.late_side.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref() else {
+            fail(format_args!("no host list for late depth copies"));
+        };
+        // SAFETY: the side list's last submission has finished (this list's
+        // has: a host list is submitted again only after that); the
+        // textures are live (this list names them and holds the twins).
+        let recorded = unsafe {
+            self.open_side(LEASE_LATE, list).and_then(|()| {
+                crate::cardzones::layer(list, false, "layer: depth textures and their twins");
+                for l in &make {
+                    // Every list submitted so far left the texture in its
+                    // layouts: from there to where a copy writes it and back.
+                    let (there, back) = crate::barriers::bracket(&l.depth, crate::barriers::ACCESS_COPY_DEST);
+                    let rest = l.twin.colour.rest().unwrap_or(UNORDERED_ACCESS);
+                    let moves = rest & COPY_SOURCE == 0;
+                    crate::barriers::record_textures(list, &there);
+                    if moves {
+                        list.ResourceBarrier(&[transition(
+                            &l.twin.colour.texture,
+                            D3D12_RESOURCE_STATES(rest as i32),
+                            D3D12_RESOURCE_STATES(COPY_SOURCE as i32),
+                        )]);
+                    }
+                    record_twin_copy(list, &l.depth, &l.twin, crate::barriers::WHOLE, false);
+                    if moves {
+                        list.ResourceBarrier(&[transition(
+                            &l.twin.colour.texture,
+                            D3D12_RESOURCE_STATES(COPY_SOURCE as i32),
+                            D3D12_RESOURCE_STATES(rest as i32),
+                        )]);
+                    }
+                    crate::barriers::record_textures(list, &back);
+                }
+                crate::cardzones::layer_close(list);
+                list.Close()
+            })
+        };
+        if let Err(e) = recorded {
+            fail(format_args!("a host list of late depth copies did not record ({e})"));
+        }
+        self.closed_side(LEASE_LATE);
+        crate::resource::TWINS_LATE[1].fetch_add(make.len() as u64, Ordering::Relaxed);
+        list.cast().ok()
+    }
+
+    /// `LARP_TWIN_LATE`, once this list is taken for submission on host
+    /// queue `queue`: the copies it left for later and did not make are
+    /// pending from here ([`LATE_PENDING`]), each in place of any pending
+    /// for the same texture (none can be: the list named the texture).
+    fn late_after(&self, queue: usize) {
+        if !self.has_late.load(Ordering::Relaxed) {
+            return;
+        }
+        let late = self.late.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = LATE_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        for l in late.iter() {
+            pending.retain(|(p, _)| !std::sync::Arc::ptr_eq(&p.depth, &l.depth));
+            pending.push((LateBack { depth: l.depth.clone(), twin: l.twin.clone(), layout: l.layout }, queue));
+        }
+        if !pending.is_empty() {
+            LATE_ANY.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Ahead of a barrier of the title's that takes the subresources `sub`
     /// of depth texture `depth` out of UNORDERED_ACCESS: the texture is
     /// given what the shaders wrote to its twin. A depth plane's twin is
@@ -11160,11 +11479,16 @@ impl HostList {
     /// DEPTH_STENCIL_WRITE for it and back; the pass leaves the list with
     /// its own state, which the next draw or dispatch replaces with the
     /// title's before it sets anything ([`HostList::pass_state_left`]).
+    ///
+    /// `layout`: the host layout the title's entry leaves the texture in.
+    /// With `LARP_TWIN_LATE`, a copy back that the next commands may not
+    /// need is left for later ([`HostList::twin_late`]).
     pub(crate) fn twin_out(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
+        layout: u32,
     ) {
         const UNORDERED_ACCESS: u32 = 0x8;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
@@ -11186,6 +11510,9 @@ impl HostList {
             }
             crate::cardzones::own(self, "layer: depth textures and their twins");
         } else {
+            if self.twin_late(depth, twin, sub, layout) {
+                return;
+            }
             if !self.twin_copy(depth, twin, sub, false) {
                 return;
             }
@@ -13797,6 +14124,9 @@ impl Meter {
         // Of those, left out (`LARP_TWIN_KEEP`).
         let [copies_kept, planes_kept] =
             [0, 1].map(|i| crate::resource::TWINS_KEPT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        // Copies back left for later, made later and left out (`LARP_TWIN_LATE`).
+        let [late_left, late_made, late_out] =
+            [0, 1, 2].map(|i| crate::resource::TWINS_LATE[i].swap(0, Ordering::Relaxed) as f64 / frames);
         // Copies in the card's memory (`crate::shadow::cards`).
         let card = crate::shadow::card_stats();
         #[cfg(feature = "diagnostics")]
@@ -13918,16 +14248,27 @@ impl Meter {
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions{kept}",
+                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions{kept}{exposure}{shadows}",
                 making = crate::pipeline::making(),
-                kept = if crate::resource::twin_keep() {
-                    format!(
-                        "; depth twins per frame (LARP_TWIN_KEEP): copies {:.1} made, {copies_kept:.1} left out; depth \
-                         plane passes {planes:.1} made, {planes_kept:.1} left out",
-                        twin_to_depth + twin_to_colour
-                    )
-                } else {
-                    String::new()
+                shadows = crate::shadowslots::line(elapsed.as_secs_f64()),
+                exposure = crate::dlss::exposure_line(),
+                kept = {
+                    let mut kept = if crate::resource::twin_keep() {
+                        format!(
+                            "; depth twins per frame (LARP_TWIN_KEEP): copies {:.1} made, {copies_kept:.1} left out; depth \
+                             plane passes {planes:.1} made, {planes_kept:.1} left out",
+                            twin_to_depth + twin_to_colour
+                        )
+                    } else {
+                        String::new()
+                    };
+                    if crate::resource::twin_late() {
+                        kept.push_str(&format!(
+                            "; copies back left for later (LARP_TWIN_LATE) {late_left:.1}, made later {late_made:.1}, \
+                             never made {late_out:.1}"
+                        ));
+                    }
+                    kept
                 },
             );
             crate::cardzones::report();
