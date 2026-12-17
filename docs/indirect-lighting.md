@@ -18,9 +18,9 @@ down to make up for it, which puts the windows, the sky and the phone's screen w
 | **The first 120 frames are not measured.** After a load they read about 13 times too bright and held the room too bright for a minute. | `standin.rs`, `after()` | none |
 | **The water's reflection colour is cleared before its sky pass** (`8673201660135e58`): texels that pass does not write were read as neighbours by the water's temporal resolve with whatever the memory held (green streaks at some render sizes). | `crates/larp-gpu/src/blackout.rs`; `State::clear_before_run` in `draw.rs` | `LARP_CLEAR_BEFORE_RUN` |
 
-With the stand-in on, two things of this tree step back unless asked for by their own switches: the exposure
-ceiling (`LARP_EXPOSURE_CEILING`) is off, and the ambient fill is not drawn (its measures stay: the holds on
-particles and reflections read them). `LARP_AMBIENT=0` gives the lighting as it was before this branch.
+With the stand-in on, the ambient fill is not drawn unless asked for (its measures stay: the holds on
+particles and reflections read them). The exposure ceiling (`LARP_EXPOSURE_CEILING`, 3 EV) stays on with it:
+without it daylit rooms ran 3 to 6 EV, sun patches blew out flat white and a veil hung toward the windows. `LARP_AMBIENT=0` gives the lighting as it was before this branch.
 
 ## Measured (RX 5700 XT, Series X profile, 2560x1440, the title's own upscaler)
 

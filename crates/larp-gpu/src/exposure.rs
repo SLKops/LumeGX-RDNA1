@@ -94,8 +94,9 @@ fn ceiling() -> Option<f32> {
     *CEILING.get_or_init(|| match std::env::var("LARP_EXPOSURE_CEILING") {
         Ok(v) if v.trim().eq_ignore_ascii_case("off") => None,
         Ok(v) => v.trim().parse::<f32>().ok().filter(|c| c.is_finite()),
-        // (With the indirect light stand-in on, `crate::standin`, no ceiling unless asked for.)
-        Err(_) => (!larp_shader::emit::host_ray_queries() && !crate::standin::on()).then_some(DEFAULT_CEILING),
+        // (Kept with the indirect light stand-in on, `crate::standin`: together they hold daylit
+        // rooms to 3 EV instead of the title's 3 to 6: shaped sun patches, no veil.)
+        Err(_) => (!larp_shader::emit::host_ray_queries()).then_some(DEFAULT_CEILING),
     })
 }
 
